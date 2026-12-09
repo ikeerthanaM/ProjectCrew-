@@ -85,6 +85,8 @@ create table if not exists public.join_requests (
   project_id uuid not null references public.projects(id) on delete cascade,
   candidate_id uuid not null references public.profiles(id) on delete cascade,
   status text not null default 'voting' check (status in ('voting','selected','not_selected','candidate_declined')),
+  origin text not null default 'applicant' check (origin in ('applicant','proposal')),
+  proposed_by uuid references public.profiles(id) on delete set null,
   created_at timestamptz not null default now(),
   unique(project_id,candidate_id)
 );
@@ -100,11 +102,42 @@ create table if not exists public.project_messages (
   id uuid primary key default gen_random_uuid(),
   project_id uuid not null references public.projects(id) on delete cascade,
   sender_id uuid references public.profiles(id) on delete set null,
-  body text not null check (char_length(trim(body)) between 1 and 2000),
+  body text not null check (char_length(trim(body)) between 1 and 12000),
   kind text not null default 'message' check (kind in ('message','system')),
   created_at timestamptz not null default now()
 );
 create index if not exists project_messages_project_created on public.project_messages(project_id,created_at asc);
+
+create table if not exists public.invite_messages (
+  id uuid primary key default gen_random_uuid(),
+  invite_id uuid not null references public.invites(id) on delete cascade,
+  sender_id uuid references public.profiles(id) on delete set null,
+  body text not null check (char_length(trim(body)) between 1 and 12000),
+  kind text not null default 'message' check (kind in ('message','system')),
+  created_at timestamptz not null default now()
+);
+create index if not exists invite_messages_invite_created on public.invite_messages(invite_id,created_at asc);
+
+create table if not exists public.user_chat_keys (
+  profile_id uuid primary key references public.profiles(id) on delete cascade,
+  public_key jsonb not null,
+  wrapped_private_key jsonb not null,
+  updated_at timestamptz not null default now()
+);
+
+create table if not exists public.chat_room_keys (
+  room_type text not null check (room_type in ('project','invite','direct')),
+  room_id uuid not null,
+  recipient_id uuid not null references public.profiles(id) on delete cascade,
+  key_version integer not null check (key_version >= 1),
+  sender_id uuid not null references public.profiles(id) on delete cascade,
+  sender_public_key jsonb not null,
+  iv text not null,
+  wrapped_key text not null,
+  created_at timestamptz not null default now(),
+  primary key (room_type, room_id, recipient_id, key_version)
+);
+create index if not exists chat_room_keys_room_recipient on public.chat_room_keys(room_type, room_id, recipient_id);
 
 create table if not exists public.project_close_votes (
   project_id uuid not null references public.projects(id) on delete cascade,
@@ -156,6 +189,36 @@ create table if not exists public.reports (
   check(reporter_id <> reported_id)
 );
 
+create table if not exists public.user_blocks (
+  blocker_id uuid not null references public.profiles(id) on delete cascade,
+  blocked_id uuid not null references public.profiles(id) on delete cascade,
+  created_at timestamptz not null default now(),
+  primary key (blocker_id, blocked_id),
+  check (blocker_id <> blocked_id)
+);
+create index if not exists user_blocks_blocked on public.user_blocks(blocked_id);
+
+create table if not exists public.direct_conversations (
+  id uuid primary key default gen_random_uuid(),
+  user_a uuid not null references public.profiles(id) on delete cascade,
+  user_b uuid not null references public.profiles(id) on delete cascade,
+  created_at timestamptz not null default now(),
+  unique (user_a, user_b),
+  check (user_a < user_b)
+);
+create index if not exists direct_conversations_user_a on public.direct_conversations(user_a);
+create index if not exists direct_conversations_user_b on public.direct_conversations(user_b);
+
+create table if not exists public.direct_messages (
+  id uuid primary key default gen_random_uuid(),
+  conversation_id uuid not null references public.direct_conversations(id) on delete cascade,
+  sender_id uuid references public.profiles(id) on delete set null,
+  body text not null check (char_length(trim(body)) between 1 and 12000),
+  kind text not null default 'message' check (kind in ('message','system')),
+  created_at timestamptz not null default now()
+);
+create index if not exists direct_messages_conv_created on public.direct_messages(conversation_id, created_at asc);
+
 -- The API uses SUPABASE_SERVICE_ROLE_KEY server-side and enforces access in Node.
 -- Never put the service key in Vite/client variables. Keep RLS enabled for any direct client use.
 alter table public.profiles enable row level security;
@@ -167,11 +230,17 @@ alter table public.invites enable row level security;
 alter table public.join_requests enable row level security;
 alter table public.join_votes enable row level security;
 alter table public.project_messages enable row level security;
+alter table public.invite_messages enable row level security;
+alter table public.user_chat_keys enable row level security;
+alter table public.chat_room_keys enable row level security;
 alter table public.project_close_votes enable row level security;
 alter table public.project_kick_proposals enable row level security;
 alter table public.project_kick_votes enable row level security;
 alter table public.project_ratings enable row level security;
 alter table public.reports enable row level security;
+alter table public.user_blocks enable row level security;
+alter table public.direct_conversations enable row level security;
+alter table public.direct_messages enable row level security;
 alter table public.avatar_allowed_viewers enable row level security;
 
 -- Initial rating is the average of self-assessed skill ratings until teammate ratings have been received from 3 distinct projects; then average each rated project's teammate scores.
