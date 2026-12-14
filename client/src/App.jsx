@@ -13,6 +13,39 @@ import {
  isRatingPublic,
  isNewcomerProfile
 } from './projectGovernance.js';
+import {
+ generateIdentityKeypair,
+ wrapPrivateKeyWithPassword,
+ unwrapPrivateKeyWithPassword,
+ computeKeyFingerprint,
+ generateRoomKey,
+ wrapRoomKeyForRecipient,
+ unwrapRoomKeyFromEnvelope,
+ encryptRoomMessage,
+ decryptRoomMessage,
+ parseE2EEEnvelope
+} from './e2ee.js';
+
+const WORKSPACE_VIEWS=new Set(['suggestions','teams','search','invites','project','messages','projects','profile','profileSetup']);
+const VIEW_HASH_MAP={
+ auth:'auth',
+ profileSetup:'setup',
+ suggestions:'suggestions',
+ teams:'teams',
+ search:'search',
+ invites:'invites',
+ project:'project',
+ messages:'messages',
+ projects:'projects',
+ profile:'profile'
+};
+const HASH_VIEW_MAP=Object.fromEntries(Object.entries(VIEW_HASH_MAP).map(([v,h])=>[h,v]));
+
+function parseHashView(){
+ if(typeof window==='undefined')return null;
+ const raw=(window.location.hash||'').replace(/^#\/?/,'').trim().toLowerCase();
+ return HASH_VIEW_MAP[raw]||null;
+}
 
 const SKILL_LEVELS={
  1:'Beginner',
@@ -238,6 +271,28 @@ const byRating=(a,b)=>numericRating(b)-numericRating(a)||(b.completedProjects||0
 const persist=(key,value)=>localStorage.setItem(key,JSON.stringify(value));
 const load=(key,fallback)=>{try{return JSON.parse(localStorage.getItem(key))??fallback}catch{return fallback}};
 const demoUser=()=>({id:'demo-user',username:'JordanD',about:'',avatar_url:null,avatar_visibility:'public',allowedViewerIds:[],allowedViewers:[],rating:0,completedProjects:0,ratedProjectsCount:0,isNewcomer:true,ratingVisible:false,skills:[],requirements:[],optionalRequirements:[],prohibitedRoles:[],profileComplete:false});
+
+function BrandMark({className='mark'}){
+ return (
+  <span className={className} aria-hidden="true">
+   <svg viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+     <linearGradient id="pc-brand-grad" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stopColor="#315d4c"/>
+      <stop offset="100%" stopColor="#173328"/>
+     </linearGradient>
+    </defs>
+    <rect x="2" y="2" width="60" height="60" rx="16" fill="url(#pc-brand-grad)"/>
+    <circle cx="18" cy="26" r="5" fill="#d9ead3"/>
+    <path d="M10.5 45.5C10.5 39.8 14.3 36 18.8 36C20.9 36 22.8 36.8 24.3 38.2" stroke="#d9ead3" strokeWidth="5.2" strokeLinecap="round"/>
+    <circle cx="46" cy="26" r="5" fill="#d9ead3"/>
+    <path d="M53.5 45.5C53.5 39.8 49.7 36 45.2 36C43.1 36 41.2 36.8 39.7 38.2" stroke="#d9ead3" strokeWidth="5.2" strokeLinecap="round"/>
+    <circle cx="32" cy="20" r="6.4" fill="#c9f36a"/>
+    <path d="M20.5 48.5C20.5 40.6 25.4 35.5 32 35.5C38.6 35.5 43.5 40.6 43.5 48.5" stroke="#c9f36a" strokeWidth="6.4" strokeLinecap="round"/>
+   </svg>
+  </span>
+ );
+}
 
 function UserAvatar({person,name,avatarUrl,className='person-avatar',alt}){
  const url=avatarUrl!==undefined?avatarUrl:(person?.avatar_url||null);
@@ -1448,7 +1503,6 @@ export default function App(){
  const [inviteFilter,setInviteFilter]=useState('all');
  const [invitesLoading,setInvitesLoading]=useState(false);
  const [inviteBusy,setInviteBusy]=useState(false);
- const [withdrawingId,setWithdrawingId]=useState(null);
  const [respondingId,setRespondingId]=useState(null);
  const [composeQuery,setComposeQuery]=useState('');
  const [modal,setModal]=useState('');
@@ -1475,10 +1529,18 @@ export default function App(){
  const [voteBusyId,setVoteBusyId]=useState(null);
  const [removingReqId,setRemovingReqId]=useState(null);
  const [projectMessagesById,setProjectMessagesById]=useState({});
+ const [inviteMessagesById,setInviteMessagesById]=useState({});
  const [chatLoading,setChatLoading]=useState(false);
  const [chatSending,setChatSending]=useState(false);
  const [chatError,setChatError]=useState('');
  const [chatPersisted,setChatPersisted]=useState(null);
+ const [inviteChatPersisted,setInviteChatPersisted]=useState(null);
+ const [e2eeStatus,setE2eeStatus]=useState('locked');
+ const [e2eeFingerprint,setE2eeFingerprint]=useState('');
+ const [e2eeUnlockPassword,setE2eeUnlockPassword]=useState('');
+ const [e2eeUnlockBusy,setE2eeUnlockBusy]=useState(false);
+ const [e2eeUnlockError,setE2eeUnlockError]=useState('');
+ const [roomE2eeMeta,setRoomE2eeMeta]=useState({});
  const [closeVoteBusy,setCloseVoteBusy]=useState(false);
  const [kickTarget,setKickTarget]=useState(null);
  const [kickReason,setKickReason]=useState('');
@@ -1486,14 +1548,69 @@ export default function App(){
  const [leaveBusy,setLeaveBusy]=useState(false);
  const [ratingBusy,setRatingBusy]=useState(false);
  const [historyLoading,setHistoryLoading]=useState(false);
+ const [blockedIds,setBlockedIds]=useState(()=>load('pc-demo-blocks',[]).map(b=>b.id));
+ const [blockedUsers,setBlockedUsers]=useState(()=>load('pc-demo-blocks',[]));
+ const [blockBusyId,setBlockBusyId]=useState(null);
+ const [blockConfirmTarget,setBlockConfirmTarget]=useState(null);
+ const [pastTeammates,setPastTeammates]=useState([]);
+ const [pastTeammatesLoading,setPastTeammatesLoading]=useState(false);
+ const [directChats,setDirectChats]=useState([]);
+ const [directMessagesById,setDirectMessagesById]=useState({});
+ const [directChatPersisted,setDirectChatPersisted]=useState(null);
+ const [projectRefreshing,setProjectRefreshing]=useState(false);
+ const [continueTarget,setContinueTarget]=useState(null);
+ const [continueBusy,setContinueBusy]=useState(false);
  const chatLogRef=useRef(null);
  const inlineChatLogRef=useRef(null);
  const activeProjectSnapshotRef=useRef(null);
  const handledClosedIdsRef=useRef(new Set());
+ const e2eeKeysRef=useRef(null);
+ const roomKeyCacheRef=useRef(new Map());
+ const roomMetaCacheRef=useRef(new Map());
+ const lastChatCountsRef=useRef({});
+ const lastThreadKeyRef=useRef('');
+ const projectSyncEpochRef=useRef(0);
+ const currentProjSeqRef=useRef(0);
  const viewRef=useRef(view);
  useEffect(()=>{viewRef.current=view;},[view]);
 
  const notify=text=>{setNotice(text);setTimeout(()=>setNotice(''),3500)};
+
+ const syncLocationHash=(targetView,{replace=false}={})=>{
+  if(typeof window==='undefined')return;
+  const slug=VIEW_HASH_MAP[targetView];
+  if(!slug)return;
+  const nextHash=`#/${slug}`;
+  if(window.location.hash===nextHash)return;
+  try{
+   if(replace&&window.history?.replaceState){
+    window.history.replaceState(null,'',nextHash);
+   }else if(window.history?.pushState){
+    window.history.pushState(null,'',nextHash);
+   }else{
+    window.location.hash=nextHash;
+   }
+  }catch{}
+ };
+
+ const navigateTo=(nextView,{replace=false}={})=>{
+  let resolved=nextView;
+  if(!user){
+   resolved='auth';
+  }else if(!user.profileComplete&&resolved!=='auth'){
+   resolved='profileSetup';
+  }else if(resolved==='project'&&!activeProject(user,projects)){
+   resolved='suggestions';
+  }else if(!WORKSPACE_VIEWS.has(resolved)&&resolved!=='auth'){
+   resolved='suggestions';
+  }
+  const changed=viewRef.current!==resolved;
+  setView(resolved);
+  syncLocationHash(resolved,{replace});
+  if(changed&&typeof window!=='undefined'){
+   window.scrollTo({top:0,behavior:'auto'});
+  }
+ };
 
  const mapServerInvite=(raw,currentUser)=>{
   const senderProfile=raw.senderProfile?normalizePerson(raw.senderProfile):null;
@@ -1510,6 +1627,7 @@ export default function App(){
    idea:raw.idea||'',
    source:raw.source||'search',
    projectId:raw.project_id||null,
+   approvedProposal:Boolean(raw.approvedProposal),
    status:raw.status||'pending',
    createdAt:raw.created_at||null,
    respondedAt:raw.responded_at||null
@@ -1589,7 +1707,7 @@ export default function App(){
  const openInvites=(tab='received')=>{
   setInviteTab(tab);
   setInviteFilter('all');
-  setView('invites');
+  navigateTo('invites');
   if(token)loadInvites(token,user);
  };
 
@@ -1602,11 +1720,288 @@ export default function App(){
    prohibitedRoles:normalizeProhibited(source?.prohibitedRoles)
   });
   setView('profileSetup');
+  syncLocationHash('profileSetup');
+  if(typeof window!=='undefined')window.scrollTo({top:0,behavior:'auto'});
+ };
+
+ const clearE2EEState=()=>{
+  e2eeKeysRef.current=null;
+  roomKeyCacheRef.current.clear();
+  roomMetaCacheRef.current.clear();
+  setE2eeStatus('locked');
+  setE2eeFingerprint('');
+  setE2eeUnlockPassword('');
+  setE2eeUnlockError('');
+  setRoomE2eeMeta({});
+ };
+
+ const initializeE2EEForAccount=async({activeToken,userId,rawPassword})=>{
+  if(!activeToken||!userId||!rawPassword)return;
+  try{
+   const existing=await api('/me/chat-key',{token:activeToken});
+   if(existing?.publicKey&&existing?.wrappedPrivateKey){
+    try{
+     const {privateKey}=await unwrapPrivateKeyWithPassword(existing.wrappedPrivateKey,rawPassword,userId);
+     const fp=existing.fingerprint||await computeKeyFingerprint(existing.publicKey);
+     e2eeKeysRef.current={userId,publicKey:existing.publicKey,privateKey,fingerprint:fp,wrappedPrivateKey:existing.wrappedPrivateKey};
+     setE2eeFingerprint(fp);
+     setE2eeStatus('ready');
+     setE2eeUnlockError('');
+     return;
+    }catch{
+     e2eeKeysRef.current={userId,publicKey:existing.publicKey,privateKey:null,fingerprint:existing.fingerprint||'',wrappedPrivateKey:existing.wrappedPrivateKey};
+     setE2eeFingerprint(existing.fingerprint||'');
+     setE2eeStatus('needs_unlock');
+     return;
+    }
+   }
+   const pair=await generateIdentityKeypair();
+   const wrappedPrivateKey=await wrapPrivateKeyWithPassword(pair.privateKeyJwk,rawPassword,userId);
+   const saved=await api('/me/chat-key',{
+    method:'PUT',
+    token:activeToken,
+    body:{publicKey:pair.publicKey,wrappedPrivateKey}
+   });
+   const fp=saved?.fingerprint||await computeKeyFingerprint(pair.publicKey);
+   e2eeKeysRef.current={userId,publicKey:pair.publicKey,privateKey:pair.privateKey,fingerprint:fp,wrappedPrivateKey};
+   setE2eeFingerprint(fp);
+   setE2eeStatus('ready');
+   setE2eeUnlockError('');
+  }catch{
+   setE2eeStatus('needs_unlock');
+  }
+ };
+
+ const unlockWithPassphrase=async e=>{
+  e.preventDefault();
+  if(!token||!user?.id||!e2eeUnlockPassword)return;
+  setE2eeUnlockBusy(true);
+  setE2eeUnlockError('');
+  try{
+   let bundle=e2eeKeysRef.current?.wrappedPrivateKey;
+   let pub=e2eeKeysRef.current?.publicKey;
+   let fp=e2eeKeysRef.current?.fingerprint||'';
+   if(!bundle||!pub){
+    const existing=await api('/me/chat-key',{token});
+    bundle=existing?.wrappedPrivateKey;
+    pub=existing?.publicKey;
+    fp=existing?.fingerprint||'';
+   }
+   if(!bundle||!pub){
+    const pair=await generateIdentityKeypair();
+    const wrappedPrivateKey=await wrapPrivateKeyWithPassword(pair.privateKeyJwk,e2eeUnlockPassword,user.id);
+    const saved=await api('/me/chat-key',{method:'PUT',token,body:{publicKey:pair.publicKey,wrappedPrivateKey}});
+    const nextFp=saved?.fingerprint||await computeKeyFingerprint(pair.publicKey);
+    e2eeKeysRef.current={userId:user.id,publicKey:pair.publicKey,privateKey:pair.privateKey,fingerprint:nextFp,wrappedPrivateKey};
+    setE2eeFingerprint(nextFp);
+    setE2eeStatus('ready');
+    setE2eeUnlockPassword('');
+    notify('End-to-end encryption unlocked.');
+    return;
+   }
+   const {privateKey}=await unwrapPrivateKeyWithPassword(bundle,e2eeUnlockPassword,user.id);
+   const resolvedFp=fp||await computeKeyFingerprint(pub);
+   e2eeKeysRef.current={userId:user.id,publicKey:pub,privateKey,fingerprint:resolvedFp,wrappedPrivateKey:bundle};
+   setE2eeFingerprint(resolvedFp);
+   setE2eeStatus('ready');
+   setE2eeUnlockPassword('');
+   roomKeyCacheRef.current.clear();
+   notify('Encrypted chat key unlocked.');
+  }catch{
+   setE2eeUnlockError('Passphrase did not unlock your saved key. Try again or reset your chat key.');
+  }finally{
+   setE2eeUnlockBusy(false);
+  }
+ };
+
+ const resetChatKeyWithPassphrase=async()=>{
+  if(!token||!user?.id||!e2eeUnlockPassword.trim())return setE2eeUnlockError('Enter your current account password above to rotate your chat key.');
+  setE2eeUnlockBusy(true);
+  setE2eeUnlockError('');
+  try{
+   const pair=await generateIdentityKeypair();
+   const wrappedPrivateKey=await wrapPrivateKeyWithPassword(pair.privateKeyJwk,e2eeUnlockPassword,user.id);
+   const saved=await api('/me/chat-key',{method:'PUT',token,body:{publicKey:pair.publicKey,wrappedPrivateKey}});
+   const nextFp=saved?.fingerprint||await computeKeyFingerprint(pair.publicKey);
+   e2eeKeysRef.current={userId:user.id,publicKey:pair.publicKey,privateKey:pair.privateKey,fingerprint:nextFp,wrappedPrivateKey};
+   roomKeyCacheRef.current.clear();
+   setE2eeFingerprint(nextFp);
+   setE2eeStatus('ready');
+   setE2eeUnlockPassword('');
+   notify('Generated a fresh end-to-end encryption key for new messages.');
+  }catch(err){
+   setE2eeUnlockError(err.message||'Could not reset encryption key.');
+  }finally{
+   setE2eeUnlockBusy(false);
+  }
+ };
+
+ const ensureRoomKeys=async(roomType,roomId,activeToken=token,{forceRefresh=false,needKeyVersions=[]}={})=>{
+  const cacheKey=`${roomType}:${roomId}`;
+  let keysByVersion=roomKeyCacheRef.current.get(cacheKey);
+  if(!keysByVersion){
+   keysByVersion=new Map();
+   roomKeyCacheRef.current.set(cacheKey,keysByVersion);
+  }
+  if(!activeToken){
+   if(!keysByVersion.has(1)){
+    const rk=await generateRoomKey();
+    keysByVersion.set(1,rk);
+   }
+   setRoomE2eeMeta(prev=>({
+    ...prev,
+    [cacheKey]:{keyVersion:1,missingPublicKeyNames:[],ready:true}
+   }));
+   return {keysByVersion,writeKeyVersion:1,writeKey:keysByVersion.get(1),missingPublicKeyNames:[]};
+  }
+
+  const missingNeeded=needKeyVersions.some(v=>Number.isInteger(v)&&!keysByVersion.has(v));
+  let bundle=roomMetaCacheRef.current.get(cacheKey);
+  if(!bundle||forceRefresh||missingNeeded){
+   bundle=await api(`/chat-keys/${roomType}/${roomId}`,{token:activeToken});
+   roomMetaCacheRef.current.set(cacheKey,bundle);
+  }
+
+  const myIdentity=e2eeKeysRef.current;
+  if(myIdentity?.privateKey&&Array.isArray(bundle?.myKeys)){
+   for(const entry of bundle.myKeys){
+    const kv=Number(entry.keyVersion||1);
+    if(keysByVersion.has(kv))continue;
+    try{
+     const unwrapped=await unwrapRoomKeyFromEnvelope({
+      wrappedEntry:entry,
+      myPrivateKey:myIdentity.privateKey,
+      roomType,
+      roomId
+     });
+     keysByVersion.set(kv,unwrapped);
+    }catch{}
+   }
+  }
+
+  const targetKv=Math.max(
+   Number(bundle?.highestKeyVersion||0),
+   Number(bundle?.minRequiredKeyVersion||1),
+   1
+  );
+  const participants=Array.isArray(bundle?.participants)?bundle.participants:[];
+  const missingPublicKeyNames=participants
+   .filter(p=>!p.publicKey)
+   .map(p=>p.username||'Member');
+
+  if(myIdentity?.privateKey&&myIdentity?.publicKey){
+   let roomKeyForWrite=keysByVersion.get(targetKv)||null;
+   let shouldCreateAndDistribute=false;
+   if(!roomKeyForWrite&&targetKv>=Number(bundle?.minRequiredKeyVersion||1)){
+    // Create room key when none exists at targetKv (first chat message OR post-departure rotation epoch)
+    const anyoneHasTarget=Object.values(bundle?.participantKeyVersions||{}).some(list=>Array.isArray(list)&&list.includes(targetKv));
+    if(!anyoneHasTarget){
+     roomKeyForWrite=await generateRoomKey();
+     keysByVersion.set(targetKv,roomKeyForWrite);
+     shouldCreateAndDistribute=true;
+    }
+   }
+
+   if(roomKeyForWrite){
+    const keyVersionsByUser=bundle?.participantKeyVersions||{};
+    const needRecipients=participants.filter(p=>{
+     if(!p.publicKey)return false;
+     if(shouldCreateAndDistribute)return true;
+     const existing=keyVersionsByUser[p.userId]||[];
+     return !existing.includes(targetKv);
+    });
+    if(needRecipients.length){
+     const entries=[];
+     for(const recipient of needRecipients){
+      try{
+       const wrapped=await wrapRoomKeyForRecipient({
+        roomKey:roomKeyForWrite,
+        myPrivateKey:myIdentity.privateKey,
+        myPublicKey:myIdentity.publicKey,
+        recipientPublicKey:recipient.publicKey,
+        roomType,
+        roomId,
+        keyVersion:targetKv
+       });
+       entries.push({recipientId:recipient.userId,...wrapped});
+      }catch{}
+     }
+     if(entries.length){
+      await api(`/chat-keys/${roomType}/${roomId}/share`,{
+       method:'POST',
+       token:activeToken,
+       body:{entries}
+      }).catch(()=>{});
+      const updatedBundle=await api(`/chat-keys/${roomType}/${roomId}`,{token:activeToken}).catch(()=>null);
+      if(updatedBundle)roomMetaCacheRef.current.set(cacheKey,updatedBundle);
+     }
+    }
+   }
+  }
+
+  setRoomE2eeMeta(prev=>{
+   const prevMeta=prev[cacheKey];
+   const nextReady=Boolean(keysByVersion.get(targetKv));
+   if(
+    prevMeta&&
+    prevMeta.keyVersion===targetKv&&
+    prevMeta.ready===nextReady&&
+    prevMeta.missingPublicKeyNames.join(',')===missingPublicKeyNames.join(',')
+   ){
+    return prev;
+   }
+   return {
+    ...prev,
+    [cacheKey]:{keyVersion:targetKv,missingPublicKeyNames,ready:nextReady}
+   };
+  });
+
+  return {
+   keysByVersion,
+   writeKeyVersion:targetKv,
+   writeKey:keysByVersion.get(targetKv)||null,
+   missingPublicKeyNames
+  };
+ };
+
+ const decryptRoomMessagesList=async(rows,roomType,roomId,keysByVersion)=>{
+  const list=Array.isArray(rows)?rows:[];
+  const out=[];
+  for(const row of list){
+   if(row.kind==='system'){
+    out.push({...row,encrypted:false,decrypted:false});
+    continue;
+   }
+   const env=parseE2EEEnvelope(row.body);
+   if(!env){
+    out.push({...row,encrypted:false,decrypted:true});
+    continue;
+   }
+   const dec=await decryptRoomMessage({
+    envelopeBody:row.body,
+    roomKeysByVersion:keysByVersion,
+    roomType,
+    roomId
+   });
+   if(dec.ok){
+    out.push({...row,body:dec.text,encrypted:true,decrypted:true,keyVersion:dec.keyVersion});
+   }else{
+    out.push({
+     ...row,
+     body:'🔒 Encrypted message — waiting for key exchange or key unlock.',
+     encrypted:true,
+     decrypted:false,
+     decryptError:dec.errorCode
+    });
+   }
+  }
+  return out;
  };
 
  const applySession=(result,messageText)=>{
   const normalized=normalizePerson(result.profile);
   localStorage.removeItem('pc-user');
+  clearE2EEState();
   setAuthToken(result.token);
   setToken(result.token);
   setRefreshToken(result.refreshToken||null);
@@ -1617,8 +2012,10 @@ export default function App(){
   setThreads([]);
   setSelectedThread(null);
   setProjectMessagesById({});
+  setInviteMessagesById({});
   setChatError('');
   setChatPersisted(null);
+  setInviteChatPersisted(null);
   setServerAvailable(null);
   setServerSearchResult(null);
   setServerSuggestions(null);
@@ -1628,8 +2025,18 @@ export default function App(){
   setKickReason('');
   setRatingProject(null);
   setRatingDraft({});
+  setBlockedIds([]);
+  setBlockedUsers([]);
+  setBlockConfirmTarget(null);
+  setPastTeammates([]);
+  setDirectChats([]);
+  setDirectMessagesById({});
+  setDirectChatPersisted(null);
+  setContinueTarget(null);
   activeProjectSnapshotRef.current=null;
   handledClosedIdsRef.current=new Set();
+  projectSyncEpochRef.current+=1;
+  currentProjSeqRef.current+=1;
   setDraft({
    about:normalized.about||'',
    skills:normalizeOwnSkills(normalized.skills),
@@ -1639,7 +2046,10 @@ export default function App(){
   });
   setPassword('');
   setAuthFeedback(null);
-  setView(normalized.profileComplete?'suggestions':'profileSetup');
+  const nextView=normalized.profileComplete?'suggestions':'profileSetup';
+  setView(nextView);
+  syncLocationHash(nextView,{replace:true});
+  if(typeof window!=='undefined')window.scrollTo({top:0,behavior:'auto'});
   if(messageText)notify(messageText);
  };
 
@@ -1648,6 +2058,7 @@ export default function App(){
  useEffect(()=>{if(!token)persist('pc-projects',projects)},[projects,token]);
  useEffect(()=>{if(!token)persist('pc-inbox',inbox)},[inbox,token]);
  useEffect(()=>{if(!token)persist('pc-threads',threads)},[threads,token]);
+ useEffect(()=>{if(!token)persist('pc-demo-blocks',blockedUsers)},[blockedUsers,token]);
 
  useEffect(()=>{
   if(!token||!refreshToken||!expiresAt)return;
@@ -1757,11 +2168,10 @@ export default function App(){
   if(handledClosedIdsRef.current.has(prevSnapshot.id))return;
   handledClosedIdsRef.current.add(prevSnapshot.id);
   activeProjectSnapshotRef.current=null;
+  projectSyncEpochRef.current+=1;
 
   // Immediately drop active status locally so UI switches out right away
   setProjects(prev=>prev.map(p=>p.id===prevSnapshot.id?{...p,status:p.status==='active'?'completed':p.status,leftMemberIds:[...new Set([...(p.leftMemberIds||[]),user?.id].filter(Boolean))]}:p));
-  setThreads(prev=>prev.filter(t=>t.projectId!==prevSnapshot.id&&t.id!=='chat-'+prevSnapshot.id));
-  setSelectedThread(curr=>curr==='chat-'+prevSnapshot.id?null:curr);
   setModal(curr=>['nominate','kick','leaveConfirm','invite'].includes(curr)?'':curr);
   setKickTarget(null);
 
@@ -1772,28 +2182,47 @@ export default function App(){
   if(freshMe)setUser(normalizePerson(freshMe));
   const ended=historyList.find(p=>p.id===prevSnapshot.id)||null;
   const label=ended?.name||prevSnapshot.name||'Your project';
+  const wasKicked=ended?.myMembership?.leftReason==='kicked';
 
-  if(viewRef.current==='project'||viewRef.current==='messages'){
-   setView('projects');
+  if(wasKicked){
+   setThreads(prev=>prev.filter(t=>t.projectId!==prevSnapshot.id&&t.id!=='chat-'+prevSnapshot.id));
+   setSelectedThread(curr=>curr==='chat-'+prevSnapshot.id?null:curr);
+  }else if(ended){
+   setThreads(prev=>prev.map(t=>(t.projectId===ended.id||t.id==='chat-'+ended.id)?{...t,projectStatus:ended.status,members:(ended.allMembers||ended.members||[]).filter(m=>m.leftReason!=='kicked')}:t));
   }
-  if(ended?.myMembership?.leftReason==='kicked'){
+
+  if(viewRef.current==='project'||(wasKicked&&viewRef.current==='messages')){
+   setView('projects');
+   syncLocationHash('projects',{replace:true});
+  }
+  if(wasKicked){
    notify(`You were removed from "${label}" by a 3/5 majority team vote.`);
   }else if(ended?.status==='dissolved'){
-   notify(`"${label}" was dissolved by team vote. Ratings are now open.`);
+   notify(`"${label}" was dissolved by team vote. You can still message the group or continue together.`);
   }else{
-   notify(`"${label}" was completed by unanimous team vote! Ratings are now open.`);
+   notify(`"${label}" was completed by unanimous team vote! You can still message the group or continue together.`);
   }
 
   if(ended&&(ended.ratableMembers||[]).some(t=>!(ended.myRatings||{})[t.id])){
    openRatingsForProject(ended);
   }
   loadTeamSuggestions(activeToken,true);
+  loadPastTeammates(activeToken,true);
  };
 
- const loadCurrentProject=async(activeToken=token)=>{
+ const loadCurrentProject=async(activeToken=token,{manual=false}={})=>{
   if(!activeToken)return null;
+  if(manual){
+   setProjectRefreshing(true);
+   projectSyncEpochRef.current+=1;
+  }
+  const startEpoch=projectSyncEpochRef.current;
+  const seq=++currentProjSeqRef.current;
   try{
    const raw=await api('/projects/current',{token:activeToken});
+   if(startEpoch!==projectSyncEpochRef.current||seq!==currentProjSeqRef.current){
+    return null;
+   }
    if(!raw){
     const prev=activeProjectSnapshotRef.current;
     if(prev?.id){
@@ -1825,10 +2254,13 @@ export default function App(){
          skills:[],
          requirements:[]
         });
-     return {id:r.id,person:cand,teamFit:r.teamFit||null};
+     return {id:r.id,origin:r.origin||'applicant',person:cand,teamFit:r.teamFit||null};
     });
     votes=Object.fromEntries((rows||[]).map(r=>[r.id,Object.fromEntries((r.votes||[]).map(v=>[v.voter_id,v.approve]))]));
    }catch{}
+   if(startEpoch!==projectSyncEpochRef.current||seq!==currentProjSeqRef.current){
+    return null;
+   }
    const active={
     ...raw,
     name:raw.name,
@@ -1854,13 +2286,16 @@ export default function App(){
     const chatId='chat-'+active.id;
     const existing=prev.find(t=>t.id===chatId||t.projectId===active.id);
     if(existing){
-     return prev.map(t=>(t.id===existing.id?{...t,id:chatId,projectId:active.id,name:active.name,idea:active.idea,members}:t));
+     return prev.map(t=>(t.id===existing.id?{...t,id:chatId,projectId:active.id,projectStatus:active.status,name:active.name,idea:active.idea,members}:t));
     }
-    return [{id:chatId,projectId:active.id,kind:'project',name:active.name,members,idea:active.idea,messages:[]},...prev];
+    return [{id:chatId,projectId:active.id,projectStatus:active.status,kind:'project',name:active.name,members,idea:active.idea,messages:[]},...prev];
    });
+   if(manual)notify('Project workspace refreshed.');
    return active;
   }catch{
    return null;
+  }finally{
+   if(manual)setProjectRefreshing(false);
   }
  };
 
@@ -1869,12 +2304,17 @@ export default function App(){
   if(!silent)setChatLoading(true);
   try{
    const data=await api('/projects/'+projectId+'/messages?limit=150',{token:activeToken});
-   if(data?.projectStatus&&data.projectStatus!=='active'){
-    const snap=activeProjectSnapshotRef.current||{id:projectId,name:'Your project'};
-    await handleRemoteProjectEnded(snap,activeToken);
+   if(data?.projectStatus&&data.projectStatus!=='active'&&activeProjectSnapshotRef.current?.id===projectId){
+    await handleRemoteProjectEnded(activeProjectSnapshotRef.current,activeToken);
     return;
    }
-   const list=Array.isArray(data?.messages)?data.messages:[];
+   const rawList=Array.isArray(data?.messages)?data.messages:[];
+   const kvs=[...new Set(rawList.map(m=>parseE2EEEnvelope(m.body)?.kv).filter(Boolean))];
+   const {keysByVersion}=await ensureRoomKeys('project',projectId,activeToken,{
+    forceRefresh:!silent,
+    needKeyVersions:kvs
+   });
+   const list=await decryptRoomMessagesList(rawList,'project',projectId,keysByVersion);
    setProjectMessagesById(prev=>({...prev,[projectId]:list}));
    if(typeof data?.persisted==='boolean')setChatPersisted(data.persisted);
    setChatError('');
@@ -1886,6 +2326,156 @@ export default function App(){
    if(!silent)setChatError(err.message||'Could not load project messages.');
   }finally{
    if(!silent)setChatLoading(false);
+  }
+ };
+
+ const loadInviteMessages=async(inviteId,activeToken=token,silent=false)=>{
+  if(!inviteId||!activeToken)return;
+  if(!silent)setChatLoading(true);
+  try{
+   const data=await api('/invites/'+inviteId+'/messages?limit=150',{token:activeToken});
+   const rawList=Array.isArray(data?.messages)?data.messages:[];
+   const kvs=[...new Set(rawList.map(m=>parseE2EEEnvelope(m.body)?.kv).filter(Boolean))];
+   const {keysByVersion}=await ensureRoomKeys('invite',inviteId,activeToken,{
+    forceRefresh:!silent,
+    needKeyVersions:kvs
+   });
+   const list=await decryptRoomMessagesList(rawList,'invite',inviteId,keysByVersion);
+   setInviteMessagesById(prev=>({...prev,[inviteId]:list}));
+   if(typeof data?.persisted==='boolean')setInviteChatPersisted(data.persisted);
+   setChatError('');
+  }catch(err){
+   if(!silent)setChatError(err.message||'Could not load conversation messages.');
+  }finally{
+   if(!silent)setChatLoading(false);
+  }
+ };
+
+ const loadBlocks=async(activeToken=token)=>{
+  if(!activeToken)return;
+  try{
+   const data=await api('/blocks',{token:activeToken});
+   setBlockedIds(Array.isArray(data?.blockedIds)?data.blockedIds:[]);
+   setBlockedUsers(Array.isArray(data?.blockedUsers)?data.blockedUsers.map(normalizePerson):[]);
+  }catch{}
+ };
+
+ const loadPastTeammates=async(activeToken=token,silent=false)=>{
+  if(!activeToken)return;
+  if(!silent)setPastTeammatesLoading(true);
+  try{
+   const data=await api('/past-teammates',{token:activeToken});
+   setPastTeammates(Array.isArray(data?.teammates)?data.teammates.map(t=>({...normalizePerson(t),busyOnProject:Boolean(t.busyOnProject),sharedProjects:t.sharedProjects||[],directConversationId:t.directConversationId||null})):[]);
+  }catch{}finally{
+   if(!silent)setPastTeammatesLoading(false);
+  }
+ };
+
+ const loadDirectChats=async(activeToken=token)=>{
+  if(!activeToken)return;
+  try{
+   const data=await api('/direct-chats',{token:activeToken});
+   const list=Array.isArray(data?.conversations)?data.conversations.map(c=>({...c,partner:normalizePerson(c.partner)})):[];
+   setDirectChats(list);
+  }catch{}
+ };
+
+ const loadDirectMessages=async(convId,activeToken=token,silent=false)=>{
+  if(!convId||!activeToken)return;
+  if(!silent)setChatLoading(true);
+  try{
+   const data=await api('/direct-chats/'+convId+'/messages?limit=150',{token:activeToken});
+   const rawList=Array.isArray(data?.messages)?data.messages:[];
+   const kvs=[...new Set(rawList.map(m=>parseE2EEEnvelope(m.body)?.kv).filter(Boolean))];
+   const {keysByVersion}=await ensureRoomKeys('direct',convId,activeToken,{
+    forceRefresh:!silent,
+    needKeyVersions:kvs
+   });
+   const list=await decryptRoomMessagesList(rawList,'direct',convId,keysByVersion);
+   setDirectMessagesById(prev=>({...prev,[convId]:list}));
+   if(typeof data?.persisted==='boolean')setDirectChatPersisted(data.persisted);
+   setChatError('');
+  }catch(err){
+   if(!silent)setChatError(err.message||'Could not load teammate chat messages.');
+  }finally{
+   if(!silent)setChatLoading(false);
+  }
+ };
+
+ const openBlockConfirm=person=>{
+  if(!person||person.id===user?.id)return;
+  setBlockConfirmTarget(normalizePerson(person));
+  setModal('blockConfirm');
+ };
+
+ const blockUser=async target=>{
+  const person=normalizePerson(target);
+  if(!person?.id||person.id===user?.id||blockBusyId)return;
+  setBlockBusyId(person.id);
+  try{
+   let blockedEntry=person;
+   if(token){
+    const res=await api('/blocks',{method:'POST',token,body:{blockedId:person.id}});
+    if(res?.blockedUser)blockedEntry=normalizePerson(res.blockedUser);
+   }
+   const nowIso=new Date().toISOString();
+   setBlockedIds(prev=>prev.includes(person.id)?prev:[...prev,person.id]);
+   setBlockedUsers(prev=>[{...blockedEntry,blockedAt:nowIso},...prev.filter(x=>x.id!==person.id)]);
+   setInbox(prev=>prev.map(inv=>{
+    const involves=(inv.senderId===person.id&&inv.recipientId===user.id)||(inv.recipientId===person.id&&inv.senderId===user.id);
+    return involves&&(inv.status==='pending'||inv.status==='chat_only')?{...inv,status:'passed',respondedAt:nowIso}:inv;
+   }));
+   setThreads(prev=>prev.filter(t=>!((t.kind==='direct'||t.kind==='chat-only')&&t.members?.some(m=>m.id===person.id))));
+   setDirectChats(prev=>prev.filter(c=>c.partnerId!==person.id&&c.partner?.id!==person.id));
+   setPastTeammates(prev=>prev.filter(p=>p.id!==person.id));
+   setServerSuggestions(prev=>Array.isArray(prev)?prev.filter(p=>p.id!==person.id):prev);
+   setServerAvailable(prev=>Array.isArray(prev)?prev.filter(p=>p.id!==person.id):prev);
+   setServerSearchResult(prev=>prev?{...prev,rows:(prev.rows||[]).filter(p=>p.id!==person.id)}:prev);
+   setSelectedThread(curr=>{
+    if(!curr)return null;
+    const t=threads.find(x=>x.id===curr);
+    if(t&&(t.kind==='direct'||t.kind==='chat-only')&&t.members?.some(m=>m.id===person.id))return null;
+    return curr;
+   });
+   if(token){
+    loadTeamSuggestions(token,true);
+    loadPastTeammates(token,true);
+    loadInvites(token,user,true);
+   }
+   setBlockConfirmTarget(null);
+   setModal('');
+   notify(`${person.username} has been blocked.`);
+  }catch(err){
+   notify(err.message||'Could not block this user.');
+  }finally{
+   setBlockBusyId(null);
+  }
+ };
+
+ const unblockUser=async(userId,username='Member')=>{
+  if(!userId||blockBusyId)return;
+  setBlockBusyId(userId);
+  try{
+   if(token){
+    await api('/blocks/'+userId,{method:'DELETE',token});
+   }
+   setBlockedIds(prev=>prev.filter(id=>id!==userId));
+   setBlockedUsers(prev=>prev.filter(u=>u.id!==userId));
+   if(token){
+    loadAvailablePeople(token,true);
+    loadTeamSuggestions(token,true);
+    loadPastTeammates(token,true);
+    loadDirectChats(token);
+    if(viewRef.current==='search')loadFilteredSearch(token,true);
+    if(viewRef.current==='suggestions'&&!project){
+     api('/people/suggestions',{token}).then(rows=>setServerSuggestions((rows||[]).map(normalizePerson))).catch(()=>{});
+    }
+   }
+   notify(`${username} has been unblocked.`);
+  }catch(err){
+   notify(err.message||'Could not unblock this user.');
+  }finally{
+   setBlockBusyId(null);
   }
  };
 
@@ -1915,16 +2505,20 @@ export default function App(){
 
  useEffect(()=>{
   if(!token||!user)return;
+  loadBlocks(token);
   loadInvites(token,user,true);
   loadProjectHistory(token,true).then(()=>loadCurrentProject(token));
+  loadPastTeammates(token,true);
+  loadDirectChats(token);
   if(user.profileComplete){
    loadTeamSuggestions(token,true);
   }
  },[token,user?.id]);
 
+ const blockedIdSet=useMemo(()=>new Set(blockedIds),[blockedIds]);
  const project=user?activeProject(user,projects):null;
- const available=people.filter(p=>p.id!==user?.id&&!activeProject(p,projects));
- const activeAvailablePool=token?(serverAvailable||[]):available;
+ const available=people.filter(p=>p.id!==user?.id&&!blockedIdSet.has(p.id)&&!activeProject(p,projects));
+ const activeAvailablePool=token?(serverAvailable||[]).filter(p=>!blockedIdSet.has(p.id)):available;
  const suggestions=useMemo(()=>available
   .filter(p=>
    !hasProhibited(user?.prohibitedRoles,p.skills)&&
@@ -1945,7 +2539,8 @@ export default function App(){
 
  const searchStats=useMemo(()=>{
   if(token&&serverSearchResult){
-   return serverSearchResult;
+   const filteredRows=(serverSearchResult.rows||[]).filter(p=>!blockedIdSet.has(p.id));
+   return {...serverSearchResult,rows:filteredRows};
   }
   const q=searchQuery.trim().toLowerCase();
   const base=activeAvailablePool;
@@ -1978,22 +2573,58 @@ export default function App(){
    return (b.coverage-a.coverage)||(b.optionalMatched-a.optionalMatched)||byRating(a,b)||a.username.localeCompare(b.username);
   });
   return {rows,totalAvailable:base.length,excludedByProhibited};
- },[token,serverSearchResult,activeAvailablePool,searchQuery,searchMinRating,searchNeeds,searchOptional,searchProhibited,searchMatchAll,searchSort]);
+ },[token,serverSearchResult,activeAvailablePool,blockedIdSet,searchQuery,searchMinRating,searchNeeds,searchOptional,searchProhibited,searchMatchAll,searchSort]);
 
  const searched=searchStats.rows;
 
  const receivedInvites=useMemo(
-  ()=>inbox.filter(i=>i.recipientId===user?.id).sort((a,b)=>new Date(b.createdAt||0).getTime()-new Date(a.createdAt||0).getTime()),
-  [inbox,user?.id]
+  ()=>inbox.filter(i=>i.recipientId===user?.id&&!blockedIdSet.has(i.senderId)).sort((a,b)=>new Date(b.createdAt||0).getTime()-new Date(a.createdAt||0).getTime()),
+  [inbox,user?.id,blockedIdSet]
  );
  const sentInvites=useMemo(
-  ()=>inbox.filter(i=>i.senderId===user?.id).sort((a,b)=>new Date(b.createdAt||0).getTime()-new Date(a.createdAt||0).getTime()),
-  [inbox,user?.id]
+  ()=>inbox.filter(i=>i.senderId===user?.id&&!blockedIdSet.has(i.recipientId)).sort((a,b)=>new Date(b.createdAt||0).getTime()-new Date(a.createdAt||0).getTime()),
+  [inbox,user?.id,blockedIdSet]
  );
  const pendingReceivedCount=useMemo(()=>receivedInvites.filter(i=>i.status==='pending').length,[receivedInvites]);
  const pendingSentCount=useMemo(()=>sentInvites.filter(i=>i.status==='pending').length,[sentInvites]);
- const acceptedInviteCount=useMemo(()=>inbox.filter(i=>(i.senderId===user?.id||i.recipientId===user?.id)&&i.status==='accepted').length,[inbox,user?.id]);
- const chatOnlyInviteCount=useMemo(()=>inbox.filter(i=>(i.senderId===user?.id||i.recipientId===user?.id)&&i.status==='chat_only').length,[inbox,user?.id]);
+ const acceptedInviteCount=useMemo(()=>inbox.filter(i=>(i.senderId===user?.id||i.recipientId===user?.id)&&!blockedIdSet.has(i.senderId===user?.id?i.recipientId:i.senderId)&&i.status==='accepted').length,[inbox,user?.id,blockedIdSet]);
+ const chatOnlyInviteCount=useMemo(()=>inbox.filter(i=>(i.senderId===user?.id||i.recipientId===user?.id)&&!blockedIdSet.has(i.senderId===user?.id?i.recipientId:i.senderId)&&i.status==='chat_only').length,[inbox,user?.id,blockedIdSet]);
+
+ const demoPastTeammates=useMemo(()=>{
+  if(token||!user)return [];
+  const map=new Map();
+  for(const p of projects){
+   const roster=(p.allMembers?.length?p.allMembers:(p.members||[]));
+   const myMem=roster.find(m=>m.id===user.id);
+   if(!myMem||myMem.leftReason==='kicked'||p.myMembership?.leftReason==='kicked')continue;
+   for(const m of roster){
+    if(!m?.id||m.id===user.id||m.leftReason==='kicked'||blockedIdSet.has(m.id))continue;
+    const prev=map.get(m.id)||{...normalizePerson(m),sharedProjects:[]};
+    if(!prev.sharedProjects.some(sp=>sp.id===p.id)){
+     prev.sharedProjects.push({
+      id:p.id,
+      name:p.name,
+      status:p.status,
+      createdAt:p.created_at||(p.createdAt?new Date(p.createdAt).toISOString():null),
+      completedAt:p.completed_at||null
+     });
+    }
+    map.set(m.id,prev);
+   }
+  }
+  return [...map.values()]
+   .map(tm=>({
+    ...tm,
+    busyOnProject:Boolean(activeProject(tm,projects)),
+    directConversationId:'demo-'+tm.id
+   }))
+   .sort((a,b)=>a.username.localeCompare(b.username));
+ },[token,user,projects,blockedIdSet]);
+
+ const displayedPastTeammates=useMemo(
+  ()=>token?pastTeammates.filter(p=>!blockedIdSet.has(p.id)):demoPastTeammates,
+  [token,pastTeammates,demoPastTeammates,blockedIdSet]
+ );
 
  const getInviteStateForPerson=personId=>{
   if(!personId||!user)return null;
@@ -2012,22 +2643,42 @@ export default function App(){
   return people.find(p=>p.id===id)||null;
  };
 
- const startDemo=()=>{
+ const startDemo=async()=>{
   setAuthToken(null);
   setToken(null);
   setRefreshToken(null);
   setExpiresAt(null);
+  clearE2EEState();
   const storedPeople=load('pc-people',null);
   setPeople(Array.isArray(storedPeople)&&storedPeople.length?storedPeople.map(normalizePerson):SEED);
   setProjects(load('pc-projects',[]));
   setInbox(load('pc-inbox',seedInvites));
   setThreads(load('pc-threads',[]));
   setDemoJoinRequests(load('pc-demo-team-reqs',[]));
+  const storedBlocks=load('pc-demo-blocks',[]);
+  setBlockedUsers(storedBlocks);
+  setBlockedIds(storedBlocks.map(b=>b.id));
+  setPastTeammates([]);
+  setDirectChats([]);
+  setDirectMessagesById({});
+  setDirectChatPersisted(null);
+  setContinueTarget(null);
+  setBlockConfirmTarget(null);
   setServerTeamSuggestions(null);
   const p=demoUser();
   setUser(p);
   setDraft({about:'',skills:[],requirements:[],optionalRequirements:[],prohibitedRoles:[]});
+  try{
+   const pair=await generateIdentityKeypair();
+   const fp=await computeKeyFingerprint(pair.publicKey);
+   e2eeKeysRef.current={userId:p.id,publicKey:pair.publicKey,privateKey:pair.privateKey,fingerprint:fp};
+   setE2eeFingerprint(fp);
+   setE2eeStatus('demo');
+  }catch{
+   setE2eeStatus('demo');
+  }
   setView('profileSetup');
+  syncLocationHash('profileSetup',{replace:true});
   notify('Demo profile ready. Add your roles and self-assessed ratings to continue.');
  };
 
@@ -2046,12 +2697,14 @@ export default function App(){
    setAuthFeedback({kind:'error',text:'Enter your password.'});return;
   }
   setAuthBusy(true);
+  const rawPassword=password;
   try{
    const endpoint=authMode==='signup'?'/auth/register':'/auth/login';
-   const payload=authMode==='signup'?{username:username.trim(),email:cleanEmail,password}:{email:cleanEmail,password};
+   const payload=authMode==='signup'?{username:username.trim(),email:cleanEmail,password:rawPassword}:{email:cleanEmail,password:rawPassword};
    const result=await api(endpoint,{method:'POST',body:payload});
    if(result.token&&result.profile){
     applySession(result,authMode==='signup'?'Account created. Set up your roles and ratings.':'Signed in.');
+    initializeE2EEForAccount({activeToken:result.token,userId:result.profile.id,rawPassword});
    }else{
     setAuthMode('login');
     setPassword('');
@@ -2066,6 +2719,7 @@ export default function App(){
 
  const signOut=async()=>{
   if(token){try{await api('/auth/logout',{method:'POST',token});}catch{}}
+  clearE2EEState();
   setUser(null);
   setToken(null);
   setAuthToken(null);
@@ -2079,19 +2733,32 @@ export default function App(){
   setThreads([]);
   setSelectedThread(null);
   setProjectMessagesById({});
+  setInviteMessagesById({});
+  setDirectChats([]);
+  setDirectMessagesById({});
+  setDirectChatPersisted(null);
+  setPastTeammates([]);
+  setBlockedIds([]);
+  setBlockedUsers([]);
+  setContinueTarget(null);
+  setBlockConfirmTarget(null);
   setChatError('');
   setChatPersisted(null);
+  setInviteChatPersisted(null);
   setKickTarget(null);
   setKickReason('');
   setRatingProject(null);
   setRatingDraft({});
   activeProjectSnapshotRef.current=null;
   handledClosedIdsRef.current=new Set();
+  projectSyncEpochRef.current+=1;
+  currentProjSeqRef.current+=1;
   setMessage('');
   setPassword('');
   setAuthFeedback(null);
   setAuthMode('login');
   setView('auth');
+  syncLocationHash('auth',{replace:true});
  };
 
  const applyAvatarUpdate=updatedRaw=>{
@@ -2156,7 +2823,7 @@ export default function App(){
    loadCurrentProject(token);
    loadTeamSuggestions(token,true);
   }
-  setView('suggestions');
+  navigateTo('suggestions');
   notify(isNewcomerProfile(updated)
    ? `Profile saved. Your self-assessed average (${shownRating(updated)}★) is used privately for matching while others see a Newcomer tag until 3 rated projects.`
    : 'Profile saved.');
@@ -2203,46 +2870,243 @@ export default function App(){
   }
  },[token,view]);
 
- // Keep active project thread auto-created & selected when entering Messages
+ // Keep browser Back / Forward synced with workspace views cleanly
  useEffect(()=>{
-  if(!project)return;
-  const chatId='chat-'+project.id;
-  setThreads(prev=>{
-   const found=prev.find(t=>t.projectId===project.id||t.id===chatId);
-   if(found){
-    const sameCount=(found.members?.length||0)===(project.members?.length||0);
-    if(sameCount&&found.name===project.name&&found.id===chatId)return prev;
-    return prev.map(t=>t.id===found.id?{...t,id:chatId,projectId:project.id,name:project.name,idea:project.idea,members:project.members}:t);
+  syncLocationHash(view,{replace:true});
+  const onHashChange=()=>{
+   const target=parseHashView();
+   if(!target)return;
+   if(!user){setView('auth');return;}
+   if(!user.profileComplete){setView('profileSetup');return;}
+   if(target==='project'&&!activeProject(user,projects)){setView('suggestions');return;}
+   if(WORKSPACE_VIEWS.has(target)&&viewRef.current!==target){
+    setView(target);
+    window.scrollTo({top:0,behavior:'auto'});
    }
-   return [{
-    id:chatId,
-    projectId:project.id,
-    kind:'project',
-    name:project.name,
-    members:project.members,
-    idea:project.idea,
-    messages:[{id:'sys-welcome-'+project.id,kind:'system',senderName:'ProjectCrew',from:'ProjectCrew',body:'Your active project chat is ready. Keep personal contact details private.',text:'Your active project chat is ready. Keep personal contact details private.',createdAt:new Date().toISOString()}]
-   },...prev];
+  };
+  window.addEventListener('hashchange',onHashChange);
+  return()=>window.removeEventListener('hashchange',onHashChange);
+ },[user?.id,user?.profileComplete,projects]);
+
+ // Automatically sync "Chat first" invite threads for both sender and recipient
+ useEffect(()=>{
+  if(!user)return;
+  setThreads(prev=>{
+   const chatFirstInvites=inbox.filter(i=>i.status==='chat_only'&&(i.senderId===user.id||i.recipientId===user.id));
+   const activeInviteIds=new Set(chatFirstInvites.map(i=>i.id));
+   let changed=false;
+   const next=[];
+   for(const t of prev){
+    if(t.kind==='chat-only'&&t.inviteId){
+     if(!activeInviteIds.has(t.inviteId)){
+      changed=true;
+      continue;
+     }
+    }
+    next.push(t);
+   }
+   for(const inv of chatFirstInvites){
+    const threadId='invite-'+inv.id;
+    const isSender=inv.senderId===user.id;
+    const partnerId=isSender?inv.recipientId:inv.senderId;
+    const partner=(isSender?inv.recipientProfile:inv.senderProfile)||personById(partnerId)||{id:partnerId,username:(isSender?inv.recipient:inv.sender)||'Member',rating:0,completedProjects:0,skills:[],requirements:[]};
+    const existingIdx=next.findIndex(t=>t.id===threadId||t.inviteId===inv.id);
+    if(existingIdx>=0){
+     const existing=next[existingIdx];
+     if(existing.id!==threadId||existing.idea!==inv.idea||existing.inviteStatus!==inv.status||existing.members?.[1]?.username!==partner.username){
+      next[existingIdx]={...existing,id:threadId,inviteId:inv.id,kind:'chat-only',members:[user,partner],idea:inv.idea,inviteStatus:inv.status,isRecipient:!isSender,projectId:inv.projectId||null};
+      changed=true;
+     }
+    }else{
+     next.push({
+      id:threadId,
+      inviteId:inv.id,
+      kind:'chat-only',
+      members:[user,partner],
+      idea:inv.idea,
+      inviteStatus:inv.status,
+      isRecipient:!isSender,
+      projectId:inv.projectId||null,
+      messages:[]
+     });
+     changed=true;
+    }
+   }
+   return changed?next:prev;
   });
-  if(view==='messages'&&!selectedThread){
-   setSelectedThread(chatId);
+ },[inbox,user?.id]);
+
+ // Re-decrypt cached room messages once identity private key unlocks
+ useEffect(()=>{
+  if(!token||e2eeStatus!=='ready')return;
+  if(project?.id)loadProjectMessages(project.id,token,true);
+  const sel=threads.find(t=>t.id===selectedThread);
+  if(sel?.kind==='project'&&sel.projectId&&sel.projectId!==project?.id){
+   loadProjectMessages(sel.projectId,token,true);
+  }else if(sel?.kind==='chat-only'&&sel.inviteId){
+   loadInviteMessages(sel.inviteId,token,true);
+  }else if(sel?.kind==='direct'&&sel.conversationId){
+   loadDirectMessages(sel.conversationId,token,true);
   }
- },[project?.id,project?.members?.length,project?.name,view,selectedThread]);
+ },[e2eeStatus,token]);
+
+ // Keep all non-kicked project threads (active AND closed completed/dissolved) synced in threads
+ useEffect(()=>{
+  if(!user)return;
+  setThreads(prev=>{
+   const validProjects=projects.filter(p=>{
+    if(p.myMembership?.leftReason==='kicked')return false;
+    const roster=p.allMembers?.length?p.allMembers:(p.members||[]);
+    const myRow=roster.find(m=>m.id===user.id);
+    if(myRow?.leftReason==='kicked')return false;
+    return true;
+   });
+   const validIds=new Set(validProjects.map(p=>p.id));
+   let changed=false;
+   const next=[];
+   for(const t of prev){
+    if(t.kind==='project'&&t.projectId&&!validIds.has(t.projectId)){
+     changed=true;
+     continue;
+    }
+    next.push(t);
+   }
+   for(const p of validProjects){
+    const chatId='chat-'+p.id;
+    const roster=p.status==='active'
+     ? (p.members||[])
+     : (p.allMembers?.length?p.allMembers:(p.members||[])).filter(m=>m.leftReason!=='kicked');
+    const existingIdx=next.findIndex(t=>t.id===chatId||t.projectId===p.id);
+    if(existingIdx>=0){
+     const existing=next[existingIdx];
+     if(
+      existing.id!==chatId||
+      existing.name!==p.name||
+      existing.projectStatus!==p.status||
+      (existing.members?.length||0)!==roster.length
+     ){
+      next[existingIdx]={...existing,id:chatId,projectId:p.id,projectStatus:p.status,name:p.name,idea:p.idea,members:roster};
+      changed=true;
+     }
+    }else{
+     next.push({
+      id:chatId,
+      projectId:p.id,
+      projectStatus:p.status,
+      kind:'project',
+      name:p.name,
+      members:roster,
+      idea:p.idea,
+      messages:p.status==='active'
+       ? [{id:'sys-welcome-'+p.id,kind:'system',senderName:'ProjectCrew',from:'ProjectCrew',body:'Your active project chat is ready. Messages are end-to-end encrypted.',text:'Your active project chat is ready. Messages are end-to-end encrypted.',createdAt:new Date().toISOString()}]
+       : []
+     });
+     changed=true;
+    }
+   }
+   return changed?next:prev;
+  });
+  if(project&&view==='messages'&&(!selectedThread||!threads.some(t=>t.id===selectedThread))){
+   setSelectedThread('chat-'+project.id);
+  }
+ },[projects,project?.id,user?.id,view,selectedThread]);
+
+ // Sync live 1-on-1 teammate direct conversations & drop blocked threads
+ useEffect(()=>{
+  if(!user)return;
+  setThreads(prev=>{
+   let changed=false;
+   const next=[];
+   for(const t of prev){
+    if((t.kind==='direct'||t.kind==='chat-only')&&t.members?.some(m=>m.id!==user.id&&blockedIdSet.has(m.id))){
+     changed=true;
+     continue;
+    }
+    next.push(t);
+   }
+   if(token){
+    for(const conv of directChats){
+     const partnerId=conv.partnerId||conv.partner?.id;
+     if(!partnerId||blockedIdSet.has(partnerId))continue;
+     const tid='direct-'+conv.id;
+     const partner=conv.partner||{id:partnerId,username:'Teammate',skills:[],requirements:[]};
+     const idx=next.findIndex(t=>t.id===tid||t.conversationId===conv.id);
+     if(idx>=0){
+      const existing=next[idx];
+      if(existing.id!==tid||existing.members?.[1]?.username!==partner.username){
+       next[idx]={...existing,id:tid,conversationId:conv.id,kind:'direct',members:[user,partner],sharedProjects:conv.sharedProjects||[]};
+       changed=true;
+      }
+     }else{
+      next.push({id:tid,conversationId:conv.id,kind:'direct',members:[user,partner],sharedProjects:conv.sharedProjects||[],messages:[]});
+      changed=true;
+     }
+    }
+   }
+   return changed?next:prev;
+  });
+ },[directChats,blockedIds,token,user?.id]);
 
  useEffect(()=>{
   if(token&&view==='projects'){
    loadProjectHistory(token);
+   loadPastTeammates(token);
   }
  },[token,view]);
 
- // Poll live active project chat messages while viewing Messages or My project
  useEffect(()=>{
-  if(!token||!project?.id)return;
-  if(view!=='messages'&&view!=='project')return;
-  loadProjectMessages(project.id,token,false);
-  const timer=setInterval(()=>loadProjectMessages(project.id,token,true),2500);
+  if(token&&view==='messages'){
+   loadDirectChats(token);
+  }
+ },[token,view]);
+
+ // Poll live active or historical project chat messages while viewing Messages or My project
+ const polledProjectChatId=useMemo(()=>{
+  if(view==='project'&&project?.id)return project.id;
+  if(view==='messages'){
+   const t=threads.find(x=>x.id===selectedThread)||threads[0]||null;
+   if(t?.kind==='project'&&t.projectId)return t.projectId;
+  }
+  return null;
+ },[view,project?.id,threads,selectedThread]);
+
+ useEffect(()=>{
+  if(!token||!polledProjectChatId)return;
+  loadProjectMessages(polledProjectChatId,token,false);
+  const timer=setInterval(()=>loadProjectMessages(polledProjectChatId,token,true),2500);
   return()=>clearInterval(timer);
- },[token,project?.id,view]);
+ },[token,polledProjectChatId]);
+
+ // Poll live invite chat-first messages & invite status while viewing a chat-only thread
+ const activeInviteThreadId=useMemo(()=>{
+  if(view!=='messages')return null;
+  const t=threads.find(x=>x.id===selectedThread)||threads[0]||null;
+  return t?.kind==='chat-only'&&t?.inviteId?t.inviteId:null;
+ },[view,threads,selectedThread]);
+
+ useEffect(()=>{
+  if(!token||!activeInviteThreadId)return;
+  loadInviteMessages(activeInviteThreadId,token,false);
+  const timer=setInterval(()=>{
+   loadInviteMessages(activeInviteThreadId,token,true);
+   loadInvites(token,user,true);
+  },2500);
+  return()=>clearInterval(timer);
+ },[token,activeInviteThreadId]);
+
+ // Poll live 1-on-1 teammate direct chat messages while viewing a direct thread
+ const activeDirectThreadId=useMemo(()=>{
+  if(view!=='messages')return null;
+  const t=threads.find(x=>x.id===selectedThread)||threads[0]||null;
+  return t?.kind==='direct'&&t?.conversationId?t.conversationId:null;
+ },[view,threads,selectedThread]);
+
+ useEffect(()=>{
+  if(!token||!activeDirectThreadId)return;
+  loadDirectMessages(activeDirectThreadId,token,false);
+  const timer=setInterval(()=>loadDirectMessages(activeDirectThreadId,token,true),2500);
+  return()=>clearInterval(timer);
+ },[token,activeDirectThreadId]);
 
  // Global real-time sync while on an active project so closure, kick votes, finish votes, and join votes update everyone immediately
  useEffect(()=>{
@@ -2271,7 +3135,7 @@ export default function App(){
   const pool=[
    ...SEED_TEAMS,
    ...projects.filter(p=>p.status==='active'&&!p.members?.some(m=>m.id===user.id))
-  ];
+  ].filter(team=>!(team.members||[]).some(m=>blockedIdSet.has(m.id)));
   const stats={
    onActiveProject:false,
    totalActiveTeams:pool.length,
@@ -2304,7 +3168,7 @@ export default function App(){
   matched.sort(compareTeamSuggestions);
   stats.matchedCount=matched.length;
   return {teams:matched,stats};
- },[token,user,project,projects,demoJoinRequests]);
+ },[token,user,project,projects,demoJoinRequests,blockedIdSet]);
 
  const teamSuggestionsData=token?(serverTeamSuggestions||{teams:[],stats:null}):demoTeamResult;
  const allSuggestedTeams=teamSuggestionsData.teams||[];
@@ -2465,22 +3329,6 @@ export default function App(){
   }
  };
 
- const withdrawInvite=async inv=>{
-  if(!inv||inv.status!=='pending')return;
-  setWithdrawingId(inv.id);
-  try{
-   if(token){
-    await api('/invites/'+inv.id,{method:'DELETE',token});
-   }
-   setInbox(prev=>prev.filter(x=>x.id!==inv.id));
-   notify(`Invitation to ${inv.recipient} withdrawn.`);
-  }catch(err){
-   notify(err.message||'Could not withdraw invitation.');
-  }finally{
-   setWithdrawingId(null);
-  }
- };
-
  const respond=async(inv,choice)=>{
   let serverResult=null;
   setRespondingId(inv.id);
@@ -2490,21 +3338,37 @@ export default function App(){
    }
    const nextStatus=choice==='pass'?'passed':choice==='chat'?'chat_only':'accepted';
    setInbox(prev=>prev.map(x=>x.id===inv.id?{...x,status:nextStatus,respondedAt:new Date().toISOString()}:x));
-   if(choice==='pass'){notify('Invitation passed.');return;}
-   const partner=inv.senderProfile||personById(inv.senderId)||{id:inv.senderId,username:inv.sender||'Member',rating:0,completedProjects:0,skills:[],requirements:[]};
-   if(choice==='chat'){
-    const existingThread=threads.find(t=>t.kind==='chat-only'&&t.members.some(m=>m.id===partner.id));
-    if(existingThread){
-     setSelectedThread(existingThread.id);
-    }else{
-     const thread={id:crypto.randomUUID(),kind:'chat-only',members:[user,partner],idea:inv.idea,messages:[]};
-     setThreads(prev=>[thread,...prev]);
-     setSelectedThread(thread.id);
-    }
-    setView('messages');
-    notify('Chat opened; no project has started.');
+   if(choice==='pass'){
+    setThreads(prev=>prev.filter(t=>t.inviteId!==inv.id&&t.id!=='invite-'+inv.id));
+    if(selectedThread==='invite-'+inv.id)setSelectedThread(null);
+    notify('Invitation passed.');
     return;
    }
+   const partner=inv.senderProfile||personById(inv.senderId)||{id:inv.senderId,username:inv.sender||'Member',rating:0,completedProjects:0,skills:[],requirements:[]};
+   if(choice==='chat'){
+    const threadId='invite-'+inv.id;
+    const thread={
+     id:threadId,
+     inviteId:inv.id,
+     kind:'chat-only',
+     members:[user,partner],
+     idea:inv.idea,
+     inviteStatus:'chat_only',
+     isRecipient:inv.recipientId===user?.id,
+     projectId:inv.projectId||null,
+     messages:[]
+    };
+    setThreads(prev=>{
+     const found=prev.find(t=>t.id===threadId||t.inviteId===inv.id);
+     return found?prev.map(t=>t.id===found.id?{...t,...thread,messages:t.messages||[]}:t):[thread,...prev];
+    });
+    setSelectedThread(threadId);
+    navigateTo('messages');
+    if(token)loadInviteMessages(inv.id,token,false);
+    notify('End-to-end encrypted chat opened; no project has started.');
+    return;
+   }
+   setThreads(prev=>prev.filter(t=>t.inviteId!==inv.id&&t.id!=='invite-'+inv.id));
    if(inv.projectId){
     const join={id:serverResult?.project?.joinRequest?.id||crypto.randomUUID(),person:user};
     setProjects(prev=>prev.map(p=>p.id===inv.projectId?{...p,joinRequests:[...(p.joinRequests||[]),join]}:p));
@@ -2527,7 +3391,7 @@ export default function App(){
    };
    setProjects(prev=>[p,...prev.filter(x=>x.id!==p.id)]);
    ensureProjectThread(p);
-   setView('project');
+   navigateTo('project');
    notify('Team formed! Combined offered, required, optional, and prohibited roles are ready.');
   }catch(err){
    notify(err.message||'Could not update invitation.');
@@ -2540,15 +3404,25 @@ export default function App(){
   const isSender=inv.senderId===user?.id;
   const otherId=isSender?inv.recipientId:inv.senderId;
   const otherProfile=(isSender?inv.recipientProfile:inv.senderProfile)||personById(otherId)||{id:otherId,username:(isSender?inv.recipient:inv.sender)||'Member',rating:0,completedProjects:0,skills:[],requirements:[]};
-  const existingThread=threads.find(t=>t.members.some(m=>m.id===otherId));
-  if(existingThread){
-   setSelectedThread(existingThread.id);
-  }else{
-   const thread={id:crypto.randomUUID(),kind:'chat-only',members:[user,otherProfile],idea:inv.idea,messages:[]};
-   setThreads(prev=>[thread,...prev]);
-   setSelectedThread(thread.id);
-  }
-  setView('messages');
+  const threadId='invite-'+inv.id;
+  const thread={
+   id:threadId,
+   inviteId:inv.id,
+   kind:'chat-only',
+   members:[user,otherProfile],
+   idea:inv.idea,
+   inviteStatus:inv.status,
+   isRecipient:!isSender,
+   projectId:inv.projectId||null,
+   messages:[]
+  };
+  setThreads(prev=>{
+   const existing=prev.find(t=>t.id===threadId||t.inviteId===inv.id);
+   return existing?prev.map(t=>t.id===existing.id?{...t,...thread,messages:t.messages||[]}:t):[thread,...prev];
+  });
+  setSelectedThread(threadId);
+  navigateTo('messages');
+  if(token)loadInviteMessages(inv.id,token,false);
  };
 
  const takeOutgoingInvite=async id=>{
@@ -2558,7 +3432,7 @@ export default function App(){
   if(token){
    active=(await loadCurrentProject(token))||active;
   }
-  if(active){ensureProjectThread(active);setView('project');return;}
+  if(active){ensureProjectThread(active);navigateTo('project');return;}
   if(inv.projectId)return notify('Your teammate request is waiting for a group vote.');
   const recipient=inv.recipientProfile||personById(inv.recipientId);
   if(!recipient)return notify('This project is no longer active.');
@@ -2566,26 +3440,30 @@ export default function App(){
   const nextProject={id:crypto.randomUUID(),name:inv.idea.slice(0,48),idea:inv.idea,status:'active',members,teamProfile:computeTeamProfile(members),createdAt:Date.now()};
   setProjects(prev=>[nextProject,...prev]);
   ensureProjectThread(nextProject);
-  setView('project');
+  navigateTo('project');
   notify(recipient.username+' accepted. Your team workspace is ready.');
  };
 
  const ensureProjectThread=p=>{
   if(!p)return;
   const chatId='chat-'+p.id;
+  const roster=p.status==='active'
+   ? (p.members||[])
+   : (p.allMembers?.length?p.allMembers:(p.members||[])).filter(m=>m.leftReason!=='kicked');
   setThreads(prev=>{
    const found=prev.find(t=>t.projectId===p.id||t.id===chatId);
    if(found){
-    return prev.map(t=>t.id===found.id?{...t,id:chatId,projectId:p.id,name:p.name,idea:p.idea,members:p.members}:t);
+    return prev.map(t=>t.id===found.id?{...t,id:chatId,projectId:p.id,projectStatus:p.status||'active',name:p.name,idea:p.idea,members:roster}:t);
    }
    return [{
     id:chatId,
     projectId:p.id,
+    projectStatus:p.status||'active',
     kind:'project',
     name:p.name,
-    members:p.members,
+    members:roster,
     idea:p.idea,
-    messages:[{id:'sys-welcome-'+p.id,kind:'system',senderName:'ProjectCrew',from:'ProjectCrew',body:'Your active project chat is ready. Keep personal contact details private.',text:'Your active project chat is ready. Keep personal contact details private.',createdAt:new Date().toISOString()}]
+    messages:[{id:'sys-welcome-'+p.id,kind:'system',senderName:'ProjectCrew',from:'ProjectCrew',body:'Your project chat is ready. Messages are end-to-end encrypted.',text:'Your project chat is ready. Messages are end-to-end encrypted.',createdAt:new Date().toISOString()}]
    },...prev];
   });
   setSelectedThread(chatId);
@@ -2594,8 +3472,53 @@ export default function App(){
  const openProjectChat=()=>{
   if(!project)return notify('No active project yet.');
   ensureProjectThread(project);
-  setView('messages');
+  navigateTo('messages');
   if(token)loadProjectMessages(project.id,token,false);
+ };
+
+ const openPastProjectChat=proj=>{
+  if(!proj?.id)return;
+  if(proj.myMembership?.leftReason==='kicked')return notify('Chat history is closed because you were removed from this project.');
+  ensureProjectThread(proj);
+  navigateTo('messages');
+  if(token)loadProjectMessages(proj.id,token,false);
+ };
+
+ const openDirectChatWithPerson=async person=>{
+  const target=normalizePerson(person);
+  if(!target?.id||target.id===user?.id)return;
+  if(blockedIdSet.has(target.id))return notify('Unblock this user first to message them.');
+  if(token){
+   try{
+    const conv=await api('/direct-chats',{method:'POST',token,body:{partnerId:target.id}});
+    const convId=conv.id;
+    const partner=conv.partner?normalizePerson(conv.partner):target;
+    const threadId='direct-'+convId;
+    setDirectChats(prev=>prev.some(c=>c.id===convId)?prev:[{id:convId,partnerId:partner.id,partner,sharedProjects:conv.sharedProjects||[],createdAt:conv.createdAt},...prev]);
+    setThreads(prev=>{
+     const existing=prev.find(t=>t.id===threadId||t.conversationId===convId);
+     const base={id:threadId,conversationId:convId,kind:'direct',members:[user,partner],sharedProjects:conv.sharedProjects||[],messages:[]};
+     return existing?prev.map(t=>t.id===existing.id?{...t,...base,messages:t.messages||[]}:t):[base,...prev];
+    });
+    setSelectedThread(threadId);
+    setModal('');
+    navigateTo('messages');
+    loadDirectMessages(convId,token,false);
+   }catch(err){
+    notify(err.message||'Could not open teammate chat.');
+   }
+   return;
+  }
+  const convId='demo-'+target.id;
+  const threadId='direct-'+convId;
+  setThreads(prev=>{
+   const existing=prev.find(t=>t.id===threadId||t.conversationId===convId);
+   const base={id:threadId,conversationId:convId,kind:'direct',members:[user,target],sharedProjects:target.sharedProjects||[],messages:[]};
+   return existing?prev.map(t=>t.id===existing.id?{...t,...base,messages:t.messages||[]}:t):[base,...prev];
+  });
+  setSelectedThread(threadId);
+  setModal('');
+  navigateTo('messages');
  };
 
  const appendDemoProjectSystemMessage=(projectId,text)=>{
@@ -2623,20 +3546,60 @@ export default function App(){
   return threads.find(t=>t.id===selectedThread)||threads[0]||null;
  },[threads,selectedThread]);
 
- const activeProjectMessages=useMemo(()=>{
-  if(!project)return [];
-  if(token)return projectMessagesById[project.id]||[];
-  const t=threads.find(x=>x.projectId===project.id||x.id==='chat-'+project.id);
+ const getProjectMessagesFor=projId=>{
+  if(!projId)return [];
+  if(token)return projectMessagesById[projId]||[];
+  const t=threads.find(x=>x.projectId===projId||x.id==='chat-'+projId);
   return (t?.messages||[]).map((m,idx)=>({
    id:m.id||`demo-${idx}`,
    senderId:m.senderId||(m.from===user?.username?user?.id:null),
    senderName:m.senderName||m.from||'Member',
-   senderAvatarUrl:m.senderAvatarUrl||m.avatar_url||null,
-   body:m.body??m.text??'',
+   body:m.decryptedPlaintext??m.body??m.text??'',
+   encrypted:Boolean(m.encrypted),
    kind:m.kind||(m.from==='ProjectCrew'?'system':'message'),
    createdAt:m.createdAt||null
   }));
- },[project,token,projectMessagesById,threads,user?.id,user?.username]);
+ };
+
+ const activeProjectMessages=useMemo(
+  ()=>getProjectMessagesFor(project?.id),
+  [project?.id,token,projectMessagesById,threads,user?.id,user?.username]
+ );
+
+ const activeThreadProjectMessages=useMemo(()=>{
+  if(activeThread?.kind!=='project'||!activeThread?.projectId)return [];
+  return getProjectMessagesFor(activeThread.projectId);
+ },[activeThread?.kind,activeThread?.projectId,token,projectMessagesById,threads,user?.id,user?.username]);
+
+ const activeInviteThreadMessages=useMemo(()=>{
+  if(!activeThread||activeThread.kind!=='chat-only'||!activeThread.inviteId)return [];
+  if(token)return inviteMessagesById[activeThread.inviteId]||[];
+  return (activeThread.messages||[]).map((m,idx)=>({
+   id:m.id||`inv-demo-${idx}`,
+   senderId:m.senderId||(m.from===user?.username?user?.id:null),
+   senderName:m.senderName||m.from||'Member',
+   senderAvatarUrl:m.senderAvatarUrl||m.avatar_url||null,
+   body:m.decryptedPlaintext??m.body??m.text??'',
+   encrypted:Boolean(m.encrypted),
+   kind:m.kind||(m.from==='ProjectCrew'?'system':'message'),
+   createdAt:m.createdAt||null
+  }));
+ },[activeThread,token,inviteMessagesById,user?.id,user?.username]);
+
+ const activeDirectThreadMessages=useMemo(()=>{
+  if(!activeThread||activeThread.kind!=='direct'||!activeThread.conversationId)return [];
+  if(token)return directMessagesById[activeThread.conversationId]||[];
+  return (activeThread.messages||[]).map((m,idx)=>({
+   id:m.id||`dir-demo-${idx}`,
+   senderId:m.senderId||(m.from===user?.username?user?.id:null),
+   senderName:m.senderName||m.from||'Member',
+   senderAvatarUrl:m.senderAvatarUrl||m.avatar_url||null,
+   body:m.decryptedPlaintext??m.body??m.text??'',
+   encrypted:Boolean(m.encrypted),
+   kind:m.kind||(m.from==='ProjectCrew'?'system':'message'),
+   createdAt:m.createdAt||null
+  }));
+ },[activeThread,token,directMessagesById,user?.id,user?.username]);
 
  const scrollChatToBottom=ref=>{
   requestAnimationFrame(()=>{
@@ -2646,25 +3609,54 @@ export default function App(){
  };
 
  useEffect(()=>{
-  if(view==='messages')scrollChatToBottom(chatLogRef);
-  if(view==='project')scrollChatToBottom(inlineChatLogRef);
- },[activeProjectMessages.length,activeThread?.id,activeThread?.messages?.length,view]);
+  const key=view==='project'
+   ? `project:${project?.id||''}`
+   : `messages:${activeThread?.id||''}`;
+  const count=view==='project'
+   ? activeProjectMessages.length
+   : activeThread?.kind==='project'
+    ? activeThreadProjectMessages.length
+    : activeThread?.kind==='direct'
+     ? activeDirectThreadMessages.length
+     : activeInviteThreadMessages.length;
+  const prevCount=lastChatCountsRef.current[key]??-1;
+  const threadSwitched=lastThreadKeyRef.current!==key;
+  lastChatCountsRef.current[key]=count;
+  lastThreadKeyRef.current=key;
+  if(threadSwitched||count>prevCount){
+   if(view==='messages')scrollChatToBottom(chatLogRef);
+   if(view==='project')scrollChatToBottom(inlineChatLogRef);
+  }
+ },[activeProjectMessages.length,activeThreadProjectMessages.length,activeInviteThreadMessages.length,activeDirectThreadMessages.length,activeThread?.id,activeThread?.kind,view,project?.id]);
 
- const sendProjectMessage=async(rawText=message)=>{
+ const sendProjectMessage=async(rawText=message,targetProj=project)=>{
   const body=String(rawText||'').trim();
-  if(!body||!project||chatSending)return;
+  if(!body||!targetProj?.id||chatSending)return;
   if(body.length>2000)return notify('Messages can be up to 2,000 characters.');
   if(token){
+   if(e2eeStatus==='needs_unlock'||!e2eeKeysRef.current?.privateKey){
+    return notify('Unlock your end-to-end encryption key first to send messages.');
+   }
    setChatSending(true);
    setChatError('');
    try{
-    const res=await api('/projects/'+project.id+'/messages',{method:'POST',token,body:{body}});
+    const {writeKey,writeKeyVersion}=await ensureRoomKeys('project',targetProj.id,token,{forceRefresh:true});
+    if(!writeKey)throw new Error('Could not initialize room encryption key.');
+    const envelope=await encryptRoomMessage({
+     plaintext:body,
+     roomKey:writeKey,
+     roomType:'project',
+     roomId:targetProj.id,
+     keyVersion:writeKeyVersion
+    });
+    const res=await api('/projects/'+targetProj.id+'/messages',{method:'POST',token,body:{body:envelope}});
     const saved=res?.message;
     if(saved){
+     const displayMsg={...saved,body,encrypted:true,decrypted:true,keyVersion:writeKeyVersion};
      setProjectMessagesById(prev=>{
-      const existing=prev[project.id]||[];
+      const existing=prev[targetProj.id]||[];
       if(existing.some(m=>m.id===saved.id))return prev;
-      return {...prev,[project.id]:[...existing,saved]};
+      return {...prev,[targetProj.id]:[...existing,displayMsg]};
      });
     }
     if(typeof res?.persisted==='boolean')setChatPersisted(res.persisted);
@@ -2679,41 +3671,195 @@ export default function App(){
    }
    return;
   }
-  const chatId='chat-'+project.id;
+  const {writeKey,writeKeyVersion}=await ensureRoomKeys('project',targetProj.id,null);
+  const cipher=await encryptRoomMessage({
+   plaintext:body,
+   roomKey:writeKey,
+   roomType:'project',
+   roomId:targetProj.id,
+   keyVersion:writeKeyVersion
+  });
+  const dec=await decryptRoomMessage({
+   envelopeBody:cipher,
+   roomKeysByVersion:new Map([[writeKeyVersion,writeKey]]),
+   roomType:'project',
+   roomId:targetProj.id
+  });
+  const chatId='chat-'+targetProj.id;
   const demoMsg={
    id:crypto.randomUUID(),
-   projectId:project.id,
+   projectId:targetProj.id,
    senderId:user.id,
    senderName:user.username,
-   senderAvatarUrl:user.avatar_url||null,
    from:user.username,
-   body,
-   text:body,
+   body:dec.ok?dec.text:body,
+   text:dec.ok?dec.text:body,
+   decryptedPlaintext:dec.ok?dec.text:body,
+   envelope:cipher,
+   encrypted:true,
    kind:'message',
    createdAt:new Date().toISOString()
   };
   setThreads(prev=>{
-   const found=prev.find(t=>t.projectId===project.id||t.id===chatId);
+   const found=prev.find(t=>t.projectId===targetProj.id||t.id===chatId);
    if(found){
     return prev.map(t=>t.id===found.id?{...t,messages:[...(t.messages||[]),demoMsg]}:t);
    }
-   return [{id:chatId,projectId:project.id,kind:'project',name:project.name,members:project.members,idea:project.idea,messages:[demoMsg]},...prev];
+   return [{id:chatId,projectId:targetProj.id,projectStatus:targetProj.status||'active',kind:'project',name:targetProj.name,members:targetProj.members||[],idea:targetProj.idea||'',messages:[demoMsg]},...prev];
   });
   setMessage('');
   scrollChatToBottom(chatLogRef);
   scrollChatToBottom(inlineChatLogRef);
  };
 
+ const sendInviteMessage=async(inviteId,rawText=message)=>{
+  const body=String(rawText||'').trim();
+  if(!body||!inviteId||chatSending)return;
+  if(body.length>2000)return notify('Messages can be up to 2,000 characters.');
+  if(token){
+   if(e2eeStatus==='needs_unlock'||!e2eeKeysRef.current?.privateKey){
+    return notify('Unlock your end-to-end encryption key first to send messages.');
+   }
+   setChatSending(true);
+   setChatError('');
+   try{
+    const {writeKey,writeKeyVersion}=await ensureRoomKeys('invite',inviteId,token,{forceRefresh:true});
+    if(!writeKey)throw new Error('Could not initialize conversation encryption key.');
+    const envelope=await encryptRoomMessage({
+     plaintext:body,
+     roomKey:writeKey,
+     roomType:'invite',
+     roomId:inviteId,
+     keyVersion:writeKeyVersion
+    });
+    const res=await api('/invites/'+inviteId+'/messages',{method:'POST',token,body:{body:envelope}});
+    const saved=res?.message;
+    if(saved){
+     const displayMsg={...saved,body,encrypted:true,decrypted:true,keyVersion:writeKeyVersion};
+     setInviteMessagesById(prev=>{
+      const existing=prev[inviteId]||[];
+      if(existing.some(m=>m.id===saved.id))return prev;
+      return {...prev,[inviteId]:[...existing,displayMsg]};
+     });
+    }
+    if(typeof res?.persisted==='boolean')setInviteChatPersisted(res.persisted);
+    setMessage('');
+    scrollChatToBottom(chatLogRef);
+   }catch(err){
+    setChatError(err.message||'Message could not be sent.');
+    notify(err.message||'Message could not be sent.');
+   }finally{
+    setChatSending(false);
+   }
+   return;
+  }
+  const {writeKey,writeKeyVersion}=await ensureRoomKeys('invite',inviteId,null);
+  const cipher=await encryptRoomMessage({
+   plaintext:body,
+   roomKey:writeKey,
+   roomType:'invite',
+   roomId:inviteId,
+   keyVersion:writeKeyVersion
+  });
+  const localMsg={
+   id:crypto.randomUUID(),
+   senderId:user.id,
+   from:user.username,
+   senderName:user.username,
+   body,
+   text:body,
+   decryptedPlaintext:body,
+   envelope:cipher,
+   encrypted:true,
+   kind:'message',
+   createdAt:new Date().toISOString()
+  };
+  setThreads(prev=>prev.map(t=>(t.id==='invite-'+inviteId||t.inviteId===inviteId)?{...t,messages:[...(t.messages||[]),localMsg]}:t));
+  setMessage('');
+  scrollChatToBottom(chatLogRef);
+ };
+
+ const sendDirectMessage=async(convId,rawText=message)=>{
+  const body=String(rawText||'').trim();
+  if(!body||!convId||chatSending)return;
+  if(body.length>2000)return notify('Messages can be up to 2,000 characters.');
+  if(token){
+   if(e2eeStatus==='needs_unlock'||!e2eeKeysRef.current?.privateKey){
+    return notify('Unlock your end-to-end encryption key first to send messages.');
+   }
+   setChatSending(true);
+   setChatError('');
+   try{
+    const {writeKey,writeKeyVersion}=await ensureRoomKeys('direct',convId,token,{forceRefresh:true});
+    if(!writeKey)throw new Error('Could not initialize direct chat encryption key.');
+    const envelope=await encryptRoomMessage({
+     plaintext:body,
+     roomKey:writeKey,
+     roomType:'direct',
+     roomId:convId,
+     keyVersion:writeKeyVersion
+    });
+    const res=await api('/direct-chats/'+convId+'/messages',{method:'POST',token,body:{body:envelope}});
+    const saved=res?.message;
+    if(saved){
+     const displayMsg={...saved,body,encrypted:true,decrypted:true,keyVersion:writeKeyVersion};
+     setDirectMessagesById(prev=>{
+      const existing=prev[convId]||[];
+      if(existing.some(m=>m.id===saved.id))return prev;
+      return {...prev,[convId]:[...existing,displayMsg]};
+     });
+    }
+    if(typeof res?.persisted==='boolean')setDirectChatPersisted(res.persisted);
+    setMessage('');
+    scrollChatToBottom(chatLogRef);
+   }catch(err){
+    setChatError(err.message||'Message could not be sent.');
+    notify(err.message||'Message could not be sent.');
+   }finally{
+    setChatSending(false);
+   }
+   return;
+  }
+  const {writeKey,writeKeyVersion}=await ensureRoomKeys('direct',convId,null);
+  const cipher=await encryptRoomMessage({
+   plaintext:body,
+   roomKey:writeKey,
+   roomType:'direct',
+   roomId:convId,
+   keyVersion:writeKeyVersion
+  });
+  const localMsg={
+   id:crypto.randomUUID(),
+   senderId:user.id,
+   senderName:user.username,
+   senderAvatarUrl:user.avatar_url||null,
+   from:user.username,
+   body,
+   text:body,
+   decryptedPlaintext:body,
+   envelope:cipher,
+   encrypted:true,
+   kind:'message',
+   createdAt:new Date().toISOString()
+  };
+  setThreads(prev=>prev.map(t=>(t.id==='direct-'+convId||t.conversationId===convId)?{...t,messages:[...(t.messages||[]),localMsg]}:t));
+  setMessage('');
+  scrollChatToBottom(chatLogRef);
+ };
+
  const sendMessage=async()=>{
   const body=message.trim();
   if(!body||!activeThread)return;
-  if(activeThread.kind==='project'&&project&&activeThread.projectId===project.id){
-   return sendProjectMessage(body);
+  if(activeThread.kind==='project'&&activeThread.projectId){
+   const targetProj=projects.find(p=>p.id===activeThread.projectId)||project||{id:activeThread.projectId,name:activeThread.name,status:activeThread.projectStatus||'completed',members:activeThread.members||[],idea:activeThread.idea||''};
+   return sendProjectMessage(body,targetProj);
   }
-  const localMsg={id:crypto.randomUUID(),from:user.username,senderName:user.username,body,text:body,kind:'message',createdAt:new Date().toISOString()};
-  setThreads(prev=>prev.map(t=>t.id===activeThread.id?{...t,messages:[...(t.messages||[]),localMsg]}:t));
-  setMessage('');
-  scrollChatToBottom(chatLogRef);
+  if(activeThread.kind==='direct'&&activeThread.conversationId){
+   return sendDirectMessage(activeThread.conversationId,body);
+  }
+  if(activeThread.kind==='chat-only'&&activeThread.inviteId){
+   return sendInviteMessage(activeThread.inviteId,body);
+  }
  };
 
  const computeDemoRatingClassification=proj=>{
@@ -2734,6 +3880,7 @@ export default function App(){
  const leaveProject=async()=>{
   if(!project||leaveBusy)return;
   setLeaveBusy(true);
+  projectSyncEpochRef.current+=1;
   try{
    const leavingId=project.id;
    const leavingName=project.name;
@@ -2741,14 +3888,13 @@ export default function App(){
     handledClosedIdsRef.current.add(leavingId);
     activeProjectSnapshotRef.current=null;
     const result=await api('/projects/'+leavingId+'/leave',{method:'POST',token,body:{}});
-    setThreads(prev=>prev.filter(t=>t.projectId!==leavingId&&t.id!=='chat-'+leavingId));
-    setSelectedThread(curr=>curr==='chat-'+leavingId?null:curr);
+    projectSyncEpochRef.current+=1;
     const historyList=await loadProjectHistory(token,true);
     const freshMe=await api('/me',{token}).catch(()=>null);
     if(freshMe)setUser(normalizePerson(freshMe));
     const ended=result?.project?normalizeHistoryProject(result.project):(historyList.find(p=>p.id===leavingId)||null);
     setModal('');
-    setView('projects');
+    navigateTo('projects',{replace:true});
     notify(result?.closed
      ? `You left "${leavingName}". The project has now closed.`
      : `You left "${leavingName}". You can rate teammates whose time overlapped with yours.`);
@@ -2756,6 +3902,7 @@ export default function App(){
      openRatingsForProject(ended);
     }
     loadTeamSuggestions(token,true);
+    loadPastTeammates(token,true);
     return;
    }
    // Demo mode leave anytime with chronological leftAt stamp
@@ -2784,7 +3931,7 @@ export default function App(){
    setProjects(prev=>prev.map(p=>p.id===leavingId?updated:p));
    appendDemoProjectSystemMessage(leavingId,`${user.username} left the team.`);
    setModal('');
-   setView('projects');
+   navigateTo('projects',{replace:true});
    notify(`You left "${leavingName}".`);
    if(cls.ratable.length)openRatingsForProject(updated);
   }catch(err){
@@ -2821,8 +3968,8 @@ export default function App(){
    done.nonOverlappingMembers=cls.nonOverlapping;
    setProjects(prev=>prev.map(p=>p.id===project.id?done:p));
    appendDemoProjectSystemMessage(project.id,`All members voted to ${closeVote.closedMode==='completed'?'finish':'dissolve'}. Project closed for everyone!`);
-   setView('projects');
-   notify(`Unanimous vote reached! "${project.name}" is now ${closeVote.closedMode}.`);
+   navigateTo('projects',{replace:true});
+   notify(`Unanimous vote reached! "${project.name}" is now ${closeVote.closedMode}. You can still message the team or continue together.`);
    if(cls.ratable.length)openRatingsForProject(done);
    return;
   }
@@ -2839,42 +3986,56 @@ export default function App(){
 
  const castFinishVote=async mode=>{
   if(!project||closeVoteBusy)return;
-  const currentMine=project.closeVote?.votes?.[user.id]||null;
+  const targetProjectId=project.id;
+  const targetProjectName=project.name;
+  const prevCloseVote=project.closeVote||evaluateCloseVotes({},project.members.map(m=>m.id));
+  const currentMine=prevCloseVote.votes?.[user.id]||null;
   const nextMode=mode==='cancel'||currentMine===mode?'cancel':mode;
   if(!token){
    applyDemoCloseVote(user.id,nextMode);
    return;
   }
+  const optimisticVotes={...(prevCloseVote.votes||{})};
+  if(nextMode==='cancel')delete optimisticVotes[user.id];
+  else optimisticVotes[user.id]=nextMode;
+  const optimisticCloseVote=evaluateCloseVotes(optimisticVotes,project.members.map(m=>m.id));
+  projectSyncEpochRef.current+=1;
+  setProjects(prev=>prev.map(p=>p.id===targetProjectId?{...p,closeVote:optimisticCloseVote}:p));
   setCloseVoteBusy(true);
   try{
-   const res=await api('/projects/'+project.id+'/finish-vote',{method:'POST',token,body:{mode:nextMode}});
+   const res=await api('/projects/'+targetProjectId+'/finish-vote',{method:'POST',token,body:{mode:nextMode}});
+   projectSyncEpochRef.current+=1;
    if(res?.closed){
-    handledClosedIdsRef.current.add(project.id);
+    handledClosedIdsRef.current.add(targetProjectId);
     activeProjectSnapshotRef.current=null;
-    setThreads(prev=>prev.filter(t=>t.projectId!==project.id&&t.id!=='chat-'+project.id));
-    setSelectedThread(curr=>curr==='chat-'+project.id?null:curr);
     const historyList=await loadProjectHistory(token,true);
     const freshMe=await api('/me',{token}).catch(()=>null);
     if(freshMe)setUser(normalizePerson(freshMe));
-    const ended=res.project?normalizeHistoryProject(res.project):(historyList.find(p=>p.id===project.id)||null);
-    setView('projects');
-    notify(`Unanimous vote reached! "${project.name}" is now ${res.status} for everyone.`);
+    const ended=res.project?normalizeHistoryProject(res.project):(historyList.find(p=>p.id===targetProjectId)||null);
+    if(ended){
+     setThreads(prev=>prev.map(t=>(t.projectId===ended.id||t.id==='chat-'+ended.id)?{...t,projectStatus:ended.status,members:(ended.allMembers||ended.members||[]).filter(m=>m.leftReason!=='kicked')}:t));
+    }
+    navigateTo('projects');
+    notify(`Unanimous vote reached! "${targetProjectName}" is now ${res.status} for everyone.`);
     if(ended&&(ended.ratableMembers||[]).length){
      openRatingsForProject(ended);
     }
     loadTeamSuggestions(token,true);
+    loadPastTeammates(token,true);
     return;
    }
-   setProjects(prev=>prev.map(p=>p.id===project.id?{...p,closeVote:res.closeVote||p.closeVote}:p));
-   loadProjectMessages(project.id,token,true);
+   setProjects(prev=>prev.map(p=>p.id===targetProjectId?{...p,closeVote:res.closeVote||optimisticCloseVote}:p));
+   loadProjectMessages(targetProjectId,token,true);
    if(nextMode==='cancel'){
     notify('Your closure vote was withdrawn.');
    }else{
-    const cnt=nextMode==='completed'?(res.closeVote?.completedCount||1):(res.closeVote?.dissolvedCount||1);
+    const cnt=nextMode==='completed'?(res.closeVote?.completedCount||optimisticCloseVote.completedCount):(res.closeVote?.dissolvedCount||optimisticCloseVote.dissolvedCount);
     const tot=res.closeVote?.total||project.members.length;
     notify(`Voted to ${nextMode==='completed'?'finish':'dissolve'} (${cnt}/${tot}). Project closes automatically when everyone agrees.`);
    }
   }catch(err){
+   projectSyncEpochRef.current+=1;
+   setProjects(prev=>prev.map(p=>p.id===targetProjectId?{...p,closeVote:prevCloseVote}:p));
    notify(err.message||'Could not update your vote.');
   }finally{
    setCloseVoteBusy(false);
@@ -2924,8 +4085,10 @@ export default function App(){
    return;
   }
   setKickBusyId(kickTarget.id);
+  projectSyncEpochRef.current+=1;
   try{
    const res=await api('/projects/'+project.id+'/kick-votes',{method:'POST',token,body:{targetId:kickTarget.id,reason:cleanReason}});
+   projectSyncEpochRef.current+=1;
    if(res?.proposal){
     setProjects(prev=>prev.map(p=>p.id===project.id?{...p,kickProposals:[...(p.kickProposals||[]).filter(k=>k.id!==res.proposal.id),res.proposal]}:p));
    }
@@ -2999,8 +4162,10 @@ export default function App(){
    return;
   }
   setKickBusyId(proposalId);
+  projectSyncEpochRef.current+=1;
   try{
    const res=await api('/projects/'+project.id+'/kick-votes/'+proposalId+'/vote',{method:'POST',token,body:{approve}});
+   projectSyncEpochRef.current+=1;
    if(res?.outcome==='passed'){
     notify(`${res.kicked?.username||'Member'} was removed by a 3/5 majority vote (${res.tally?.yes}/${res.tally?.total} yes).`);
     await loadCurrentProject(token);
@@ -3035,8 +4200,10 @@ export default function App(){
    return;
   }
   setKickBusyId(proposalId);
+  projectSyncEpochRef.current+=1;
   try{
    await api('/projects/'+project.id+'/kick-votes/'+proposalId,{method:'DELETE',token});
+   projectSyncEpochRef.current+=1;
    setProjects(prev=>prev.map(p=>p.id===project.id?{...p,kickProposals:(p.kickProposals||[]).filter(k=>k.id!==proposalId)}:p));
    loadProjectMessages(project.id,token,true);
    notify('Removal vote cancelled.');
@@ -3099,23 +4266,104 @@ export default function App(){
   }
  };
 
- const continueGroup=async old=>{
-  let next={...old,id:crypto.randomUUID(),name:'Next project',idea:'',status:'active',createdAt:Date.now(),created_at:new Date().toISOString(),completed_at:null,ratingsComplete:false,leftMemberIds:[],closeVote:evaluateCloseVotes({},(old.members||[]).map(m=>m.id)),kickProposals:[]};
-  if(token){
-   try{
-    const result=await api('/projects/'+old.id+'/continue',{method:'POST',token,body:{name:'Next project',idea:''}});
-    await loadCurrentProject(token);
-    ensureProjectThread({...next,id:result.id});
-    setView('project');
-    return;
-   }catch(err){return notify(err.message||'Could not continue this group.');}
+ const openContinueModal=({project:oldProj=null,person=null}={})=>{
+  if(project)return notify('Finish or leave your current active project before starting a new one.');
+  const busyById=new Map(displayedPastTeammates.map(t=>[t.id,Boolean(t.busyOnProject)]));
+  if(oldProj){
+   const roster=(oldProj.allMembers?.length?oldProj.allMembers:(oldProj.members||[])).filter(
+    m=>m.id!==user.id&&m.leftReason!=='kicked'&&!blockedIdSet.has(m.id)
+   );
+   if(!roster.length)return notify('No non-blocked past teammates from this project are available to continue with.');
+   const options=roster.map(m=>({
+    ...normalizePerson(m),
+    busyOnProject:busyById.get(m.id)||(!token&&Boolean(activeProject(m,projects)))
+   }));
+   const availableIds=options.filter(o=>!o.busyOnProject).map(o=>o.id);
+   setContinueTarget({
+    mode:'project',
+    projectId:oldProj.id,
+    sourceLabel:oldProj.name,
+    name:(`${oldProj.name} · Next`).slice(0,80),
+    idea:oldProj.idea||'',
+    options,
+    selectedIds:availableIds.length?availableIds:options.map(o=>o.id)
+   });
+   setModal('continueProject');
+   return;
   }
-  const nowIso=new Date().toISOString();
-  next.members=(old.members||[]).map(m=>({...m,joinedAt:nowIso,leftAt:null,leftReason:null}));
-  next.allMembers=next.members;
-  setProjects(prev=>[next,...prev]);
-  ensureProjectThread(next);
-  setView('project');
+  const cleanPerson=person?normalizePerson(person):null;
+  const options=displayedPastTeammates.length
+   ? displayedPastTeammates
+   : (cleanPerson?[{...cleanPerson,busyOnProject:false}]:[]);
+  if(!options.length)return notify('No past teammates available to continue with yet.');
+  const initialId=cleanPerson?.id||(options.find(o=>!o.busyOnProject)?.id||options[0]?.id);
+  setContinueTarget({
+   mode:'people',
+   projectId:null,
+   sourceLabel:cleanPerson?cleanPerson.username:'Past teammates',
+   name:cleanPerson?`New project with ${cleanPerson.username}`:'Next project',
+   idea:'',
+   options,
+   selectedIds:initialId?[initialId]:[]
+  });
+  setModal('continueProject');
+ };
+
+ const submitContinueProject=async()=>{
+  if(!continueTarget||continueBusy)return;
+  const cleanName=continueTarget.name.trim();
+  const cleanIdea=continueTarget.idea.trim();
+  const memberIds=(continueTarget.selectedIds||[]).filter(id=>id&&id!==user?.id&&!blockedIdSet.has(id));
+  if(!cleanName)return notify('Enter a project name.');
+  if(!memberIds.length)return notify('Select at least one available teammate.');
+  setContinueBusy(true);
+  projectSyncEpochRef.current+=1;
+  try{
+   if(token){
+    const endpoint=continueTarget.mode==='project'&&continueTarget.projectId
+     ? `/projects/${continueTarget.projectId}/continue`
+     : '/projects/continue-with-people';
+    const created=await api(endpoint,{method:'POST',token,body:{name:cleanName,idea:cleanIdea,memberIds}});
+    projectSyncEpochRef.current+=1;
+    await loadCurrentProject(token);
+    if(created?.id)ensureProjectThread({...created,members:normalizeTeamMembers(created.members||[])});
+    setModal('');
+    setContinueTarget(null);
+    navigateTo('project');
+    notify(`Started "${cleanName}"!`);
+    loadTeamSuggestions(token,true);
+    return;
+   }
+   const nowIso=new Date().toISOString();
+   const picked=continueTarget.options.filter(o=>memberIds.includes(o.id)).map(m=>({...normalizePerson(m),joinedAt:nowIso,leftAt:null,leftReason:null}));
+   const nextMembers=[{...user,joinedAt:nowIso,leftAt:null,leftReason:null},...picked];
+   const nextProj={
+    id:crypto.randomUUID(),
+    name:cleanName,
+    idea:cleanIdea,
+    status:'active',
+    createdAt:Date.now(),
+    created_at:nowIso,
+    completed_at:null,
+    ratingsComplete:false,
+    leftMemberIds:[],
+    members:nextMembers,
+    allMembers:nextMembers,
+    teamProfile:computeTeamProfile(nextMembers),
+    closeVote:evaluateCloseVotes({},nextMembers.map(m=>m.id)),
+    kickProposals:[]
+   };
+   setProjects(prev=>[nextProj,...prev]);
+   ensureProjectThread(nextProj);
+   setModal('');
+   setContinueTarget(null);
+   navigateTo('project');
+   notify(`Started "${cleanName}"!`);
+  }catch(err){
+   notify(err.message||'Could not start the continued project.');
+  }finally{
+   setContinueBusy(false);
+  }
  };
 
  const openNominateModal=()=>{
@@ -3123,7 +4371,7 @@ export default function App(){
   setNominateQuery('');
   setNominateHideConflicts(true);
   setModal('nominate');
-  if(token)loadAvailablePeople(token);
+  if(token)loadAvailablePeople(token,false,{includeTeamFit:true});
  };
 
  const nominatePerson=async candidate=>{
@@ -3135,9 +4383,22 @@ export default function App(){
    return notify(`${candidate.username} is already in the team vote queue.`);
   }
   setNominateBusyId(candidate.id);
+  projectSyncEpochRef.current+=1;
   try{
    if(token){
     const res=await api('/projects/'+project.id+'/nominate',{method:'POST',token,body:{candidateId:candidate.id}});
+    projectSyncEpochRef.current+=1;
+    if(res?.outcome==='invited'){
+     if(res.invite){
+      const mappedInv=mapServerInvite(res.invite,user);
+      setInbox(prev=>[mappedInv,...prev.filter(x=>x.id!==mappedInv.id)]);
+     }
+     loadProjectMessages(project.id,token,true);
+     loadAvailablePeople(token,true,{includeTeamFit:true});
+     setModal('');
+     notify(`Majority approved! Team invitation sent to ${candidate.username}.`);
+     return;
+    }
     if(res?.outcome==='approved'){
      const nextMembers=res.team?.members?.length
       ? normalizeTeamMembers(res.team.members)
@@ -3148,13 +4409,13 @@ export default function App(){
       teamProfile:res.team?.teamProfile||computeTeamProfile(nextMembers)
      }));
      loadProjectMessages(project.id,token,true);
-     loadAvailablePeople(token,true);
+     loadAvailablePeople(token,true,{includeTeamFit:true});
      setModal('');
      notify(`${candidate.username} joined the team and combined team roles updated.`);
      return;
     }
     const jr=res?.request;
-    const reqEntry={id:jr?.id||crypto.randomUUID(),person:normalizePerson(res?.candidate||candidate)};
+    const reqEntry={id:jr?.id||crypto.randomUUID(),origin:'proposal',person:normalizePerson(res?.candidate||candidate)};
     const initialVotes=res?.votes||{[user.id]:true};
     setProjects(prev=>prev.map(p=>p.id!==project.id?p:{
      ...p,
@@ -3163,7 +4424,7 @@ export default function App(){
     }));
     loadProjectMessages(project.id,token,true);
     const needed=res?.tally?.needed||(Math.floor(project.members.length/2)+1);
-    notify(`Proposed ${candidate.username} for vote (your Yes vote is recorded — needs ${needed} yes).`);
+    notify(`Proposed ${candidate.username} for vote (your Yes vote is recorded — needs ${needed} yes to send invite).`);
     return;
    }
    // Demo mode validation
@@ -3175,22 +4436,36 @@ export default function App(){
    const total=project.members.length;
    const needed=Math.floor(total/2)+1;
    if(1>=needed){
-    const nextMembers=[...project.members,normalizePerson(candidate)];
-    setProjects(prev=>prev.map(p=>p.id!==project.id?p:{...p,members:nextMembers,teamProfile:computeTeamProfile(nextMembers)}));
-    appendDemoProjectSystemMessage(project.id,`${candidate.username} joined the team by vote. Team roles updated.`);
+    const demoInvite={
+     id:crypto.randomUUID(),
+     senderId:user.id,
+     sender:user.username,
+     senderProfile:user,
+     recipientId:candidate.id,
+     recipient:candidate.username,
+     recipientProfile:normalizePerson(candidate),
+     idea:`Team proposal approved (1/${total} yes) to invite you to "${project.name}": ${project.idea}`.slice(0,500),
+     source:'team',
+     projectId:project.id,
+     approvedProposal:true,
+     status:'pending',
+     createdAt:new Date().toISOString()
+    };
+    setInbox(prev=>[demoInvite,...prev]);
+    appendDemoProjectSystemMessage(project.id,`Majority approved inviting ${candidate.username} — a team invitation has been sent.`);
     setModal('');
-    notify(`${candidate.username} joined the team.`);
+    notify(`Majority approved! Team invitation sent to ${candidate.username}.`);
     return;
    }
    const reqId=crypto.randomUUID();
-   const reqEntry={id:reqId,person:normalizePerson(candidate)};
+   const reqEntry={id:reqId,origin:'proposal',person:normalizePerson(candidate)};
    setProjects(prev=>prev.map(p=>p.id!==project.id?p:{
     ...p,
     joinRequests:[...(p.joinRequests||[]),reqEntry],
     votes:{...(p.votes||{}),[reqId]:{[user.id]:true}}
    }));
-   appendDemoProjectSystemMessage(project.id,`${user.username} proposed adding ${candidate.username} by team vote.`);
-   notify(`Proposed ${candidate.username} for team vote (1/${needed} yes).`);
+   appendDemoProjectSystemMessage(project.id,`${user.username} proposed inviting ${candidate.username} by team vote.`);
+   notify(`Proposed ${candidate.username} for team vote (1/${needed} yes to send invite).`);
   }catch(err){
    notify(err.message||'Could not propose this member.');
   }finally{
@@ -3201,9 +4476,11 @@ export default function App(){
  const removeJoinRequest=async reqItem=>{
   if(!project||!reqItem?.id)return;
   setRemovingReqId(reqItem.id);
+  projectSyncEpochRef.current+=1;
   try{
    if(token){
     await api('/projects/'+project.id+'/join-requests/'+reqItem.id,{method:'DELETE',token});
+    projectSyncEpochRef.current+=1;
    }
    setProjects(prev=>prev.map(p=>{
     if(p.id!==project.id)return p;
@@ -3222,6 +4499,7 @@ export default function App(){
  const applyDemoVote=(requestId,voterId,approve)=>{
   if(!project)return;
   let toastText='';
+  let createdProposalInvite=null;
   setProjects(prev=>prev.map(p=>{
    if(p.id!==project.id)return p;
    const votes={...(p.votes||{})};
@@ -3235,8 +4513,32 @@ export default function App(){
    const needed=Math.floor(total/2)+1;
    const yes=activeEntries.filter(([,v])=>v).length;
    if(yes>=needed){
-    const nextMembers=[...p.members,jr.person];
     delete votes[requestId];
+    if(jr.origin==='proposal'){
+     toastText=`Majority approved inviting ${jr.person.username} (${yes}/${total} yes) — a team invitation has been sent.`;
+     createdProposalInvite={
+      id:crypto.randomUUID(),
+      senderId:user.id,
+      sender:user.username,
+      senderProfile:user,
+      recipientId:jr.person.id,
+      recipient:jr.person.username,
+      recipientProfile:jr.person,
+      idea:`Team proposal approved (${yes}/${total} yes) to invite you to "${p.name}": ${p.idea}`.slice(0,500),
+      source:'team',
+      projectId:p.id,
+      approvedProposal:true,
+      status:'pending',
+      createdAt:new Date().toISOString()
+     };
+     appendDemoProjectSystemMessage(p.id,toastText);
+     return {
+      ...p,
+      joinRequests:p.joinRequests.filter(x=>x.id!==requestId),
+      votes
+     };
+    }
+    const nextMembers=[...p.members,jr.person];
     toastText=`${jr.person.username} joined the team by majority vote (${yes}/${total} yes). Team roles updated.`;
     appendDemoProjectSystemMessage(p.id,toastText);
     return {
@@ -3260,6 +4562,9 @@ export default function App(){
    toastText=`Vote recorded (${yes}/${needed} yes needed · ${activeEntries.length}/${total} voted).`;
    return {...p,votes};
   }));
+  if(createdProposalInvite){
+   setInbox(prev=>[createdProposalInvite,...prev]);
+  }
   if(toastText)notify(toastText);
  };
 
@@ -3270,9 +4575,28 @@ export default function App(){
    return;
   }
   setVoteBusyId(requestId);
+  projectSyncEpochRef.current+=1;
   try{
    const result=await api('/projects/'+project.id+'/join-requests/'+requestId+'/vote',{method:'POST',token,body:{approve}});
-   if(result?.outcome==='approved'){
+   projectSyncEpochRef.current+=1;
+   if(result?.outcome==='invited'){
+    setProjects(prev=>prev.map(p=>{
+     if(p.id!==project.id)return p;
+     const nextVotes={...(p.votes||{})};
+     delete nextVotes[requestId];
+     return {
+      ...p,
+      joinRequests:(p.joinRequests||[]).filter(x=>x.id!==requestId),
+      votes:nextVotes
+     };
+    }));
+    if(result.invite){
+     const mappedInv=mapServerInvite(result.invite,user);
+     setInbox(prev=>[mappedInv,...prev.filter(x=>x.id!==mappedInv.id)]);
+    }
+    loadProjectMessages(project.id,token,true);
+    notify(`Majority approved! Team invitation sent to ${result.candidate?.username||'candidate'}.`);
+   }else if(result?.outcome==='approved'){
     const winner=result.selected;
     const updatedTeam=result.team;
     setProjects(prev=>prev.map(p=>{
@@ -3311,7 +4635,7 @@ export default function App(){
      return {...p,joinRequests:(p.joinRequests||[]).filter(x=>x.id!==requestId),votes:nextVotes};
     }));
     loadProjectMessages(project.id,token,true);
-    notify(`${result.candidate?.username||'That candidate'} already joined another active project.`);
+    notify(`${result.candidate?.username||'That candidate'} is unavailable or blocked.`);
    }else{
     setProjects(prev=>prev.map(p=>{
      if(p.id!==project.id)return p;
@@ -3333,7 +4657,7 @@ export default function App(){
  const addDemoJoinRequest=()=>{
   const candidate=available.find(p=>!project.members.some(m=>m.id===p.id)&&!(project.joinRequests||[]).some(j=>j.person?.id===p.id));
   if(!candidate)return notify('No available sample members remain.');
-  const request={id:crypto.randomUUID(),person:candidate};
+  const request={id:crypto.randomUUID(),origin:'applicant',person:candidate};
   setProjects(prev=>prev.map(p=>p.id===project.id?{...p,joinRequests:[...(p.joinRequests||[]),request]}:p));
   appendDemoProjectSystemMessage(project.id,`${candidate.username} asked to join the team. Vote in My project.`);
  };
@@ -3382,14 +4706,14 @@ export default function App(){
 
  const composeCandidates=useMemo(()=>{
   const q=composeQuery.trim().toLowerCase();
-  const base=activeAvailablePool.filter(p=>p.id!==user?.id);
+  const base=activeAvailablePool.filter(p=>p.id!==user?.id&&!blockedIdSet.has(p.id));
   if(!q)return base.slice(0,25);
   return base.filter(p=>
    p.username.toLowerCase().includes(q)||
    (p.about||'').toLowerCase().includes(q)||
    (p.skills||[]).some(s=>s.role.toLowerCase().includes(q))
   ).slice(0,25);
- },[activeAvailablePool,composeQuery,user?.id]);
+ },[activeAvailablePool,composeQuery,user?.id,blockedIdSet]);
 
  const nominateCandidates=useMemo(()=>{
   if(!project)return [];
@@ -3398,7 +4722,7 @@ export default function App(){
   const q=nominateQuery.trim().toLowerCase();
   const tp=activeTeamProfile||computeTeamProfile(project.members||[]);
   const rows=activeAvailablePool
-   .filter(p=>p.id!==user?.id&&!memberIds.has(p.id))
+   .filter(p=>p.id!==user?.id&&!memberIds.has(p.id)&&!blockedIdSet.has(p.id))
    .filter(p=>!q||
     p.username.toLowerCase().includes(q)||
     (p.about||'').toLowerCase().includes(q)||
@@ -3425,7 +4749,7 @@ export default function App(){
    return byRating(a.person,b.person)||a.person.username.localeCompare(b.person.username);
   });
   return rows.slice(0,40);
- },[project,activeAvailablePool,user?.id,nominateQuery,nominateHideConflicts,activeTeamProfile,token]);
+ },[project,activeAvailablePool,user?.id,blockedIdSet,nominateQuery,nominateHideConflicts,activeTeamProfile,token]);
 
  const waitingVoteCount=(project?.joinRequests?.length||0)+(project?.kickProposals?.length||0);
  const pendingRatingsTotal=useMemo(()=>{
@@ -3441,7 +4765,7 @@ export default function App(){
   return (
    <div className="auth-shell">
     <section className="auth-card">
-     <div className="brand"><span className="mark"></span><span>ProjectCrew</span></div>
+     <div className="brand"><BrandMark/><span>ProjectCrew</span></div>
      <div className="eyebrow">Find people who fit your project</div>
      <h1>{authMode==='signup'?'Make things together.':'Welcome back.'}</h1>
      <p className="muted">{authMode==='signup'?'Create your account and jump straight into setting up your roles and ratings. Only your username is shown publicly.':'Sign in with your email and password.'}</p>
@@ -3468,18 +4792,20 @@ export default function App(){
  return (
   <div className="app">
    <aside className="sidebar">
-    <div className="brand"><span className="mark"></span><span>ProjectCrew</span></div>
+    <div className="brand"><BrandMark/><span>ProjectCrew</span></div>
     <div className="navlabel">Workspace</div>
-    <nav className="nav">
+    <nav className="nav" aria-label="Workspace navigation">
      {nav.map(([key,title])=>(
       <button
+       type="button"
        key={key}
+       aria-current={view===key?'page':undefined}
        className={view===key?'active':''}
        onClick={()=>{
         if(!user.profileComplete)return notify('Finish your profile before exploring ProjectCrew.');
         if(key==='project'&&!project)return notify('No active project yet.');
-        if(key==='messages'&&project){openProjectChat();return;}
-        setView(key);
+        if(key==='messages'&&project&&(!selectedThread||!threads.some(t=>t.id===selectedThread))){openProjectChat();return;}
+        navigateTo(key);
        }}
       >
        <span>{title}</span>
@@ -3491,7 +4817,7 @@ export default function App(){
      ))}
     </nav>
     <div className="sidebar-user">
-     <button type="button" className="avatar-btn" title="Open your profile" onClick={()=>user.profileComplete&&setView('profile')}>
+     <button type="button" className="avatar-btn" title="Open your profile" onClick={()=>user.profileComplete&&navigateTo('profile')}>
       <UserAvatar person={user} className="avatar"/>
      </button>
      <div>
@@ -3502,7 +4828,7 @@ export default function App(){
         : `★ ${shownRating(user)}`}  |  {user.completedProjects} projects
       </small>
      </div>
-     <button className="logout" title="Sign out" onClick={signOut}>Sign out</button>
+     <button type="button" className="logout" title="Sign out" onClick={signOut}>Sign out</button>
     </div>
    </aside>
 
@@ -3619,7 +4945,7 @@ export default function App(){
             onInvite={invitePerson}
            />
           ))}</div>
-        : <div className="empty"><b>No reciprocal matches yet.</b><p className="muted">Try Open Search to browse and invite any available member, even when roles don't match both ways.</p><button className="button light small" onClick={()=>setView('search')}>Open Search people</button></div>}
+        : <div className="empty"><b>No reciprocal matches yet.</b><p className="muted">Try Open Search to browse and invite any available member, even when roles don't match both ways.</p><button className="button light small" onClick={()=>navigateTo('search')}>Open Search people</button></div>}
      </>
     )}
 
@@ -3649,7 +4975,7 @@ export default function App(){
          <b>Team invite mode · {project.name}</b>
          <span className="muted">Invitations you send here ask available members to join your current project (majority team vote).</span>
         </div>
-        <button type="button" className="button ghost small" onClick={()=>setView('project')}>Back to project</button>
+        <button type="button" className="button ghost small" onClick={()=>navigateTo('project')}>Back to project</button>
        </div>
       )}
 
@@ -3838,7 +5164,7 @@ export default function App(){
        <div>
         <div className="eyebrow">Invitations</div>
         <h1>Manage your invitations.</h1>
-        <p>Send project invitations, review who invited you, track replies, or withdraw pending invites.</p>
+        <p>Send project invitations, review who invited you, chat first before committing, and track replies.</p>
        </div>
        <div className="actions">
         {token&&(
@@ -3916,7 +5242,7 @@ export default function App(){
          const otherProfile=(isReceived?inv.senderProfile:inv.recipientProfile)||personById(otherId);
          const isPending=inv.status==='pending';
          const statusLabel=INVITE_STATUS_LABELS[inv.status]||inv.status;
-         const sourceLabel=INVITE_SOURCE_LABELS[inv.source]||'Direct';
+         const sourceLabel=inv.approvedProposal?'Approved team proposal':(INVITE_SOURCE_LABELS[inv.source]||'Direct');
          return (
           <article className={`panel invite-row-card status-${inv.status}`} key={inv.id}>
            <div className="invite-row-top">
@@ -3971,25 +5297,28 @@ export default function App(){
                <button type="button" className="button ghost small" disabled={respondingId===inv.id} onClick={()=>respond(inv,'pass')}>Pass</button>
                <button type="button" className="button light small" disabled={respondingId===inv.id} onClick={()=>respond(inv,'chat')}>Chat first</button>
                <button type="button" className="button small" disabled={respondingId===inv.id} onClick={()=>respond(inv,'accept')}>
-                {respondingId===inv.id?'Saving...':(inv.projectId?'Request to join':'Accept & start')}
+                {respondingId===inv.id?'Saving...':(inv.projectId?(inv.approvedProposal?'Accept & join team':'Request to join'):'Accept & start')}
                </button>
               </>
              )}
              {!isReceived&&isPending&&(
-              <button
-               type="button"
-               className="button ghost small"
-               disabled={withdrawingId===inv.id}
-               onClick={()=>withdrawInvite(inv)}
-              >
-               {withdrawingId===inv.id?'Withdrawing...':'Withdraw invite'}
-              </button>
+              <span className="invite-pending-note">Awaiting recipient reply</span>
              )}
              {inv.status==='accepted'&&(
               <button type="button" className="button small" onClick={()=>takeOutgoingInvite(inv.id)}>Open project</button>
              )}
              {inv.status==='chat_only'&&(
-              <button type="button" className="button light small" onClick={()=>openInviteChat(inv)}>Open chat</button>
+              <>
+               {isReceived&&(
+                <>
+                 <button type="button" className="button ghost small" disabled={respondingId===inv.id} onClick={()=>respond(inv,'pass')}>Pass</button>
+                 <button type="button" className="button small" disabled={respondingId===inv.id} onClick={()=>respond(inv,'accept')}>
+                  {respondingId===inv.id?'Saving...':(inv.projectId?(inv.approvedProposal?'Accept & join team':'Request to join'):'Accept & start')}
+                 </button>
+                </>
+               )}
+               <button type="button" className="button light small" onClick={()=>openInviteChat(inv)}>Open chat</button>
+              </>
              )}
             </div>
            </div>
@@ -4015,7 +5344,7 @@ export default function App(){
          {inviteFilter!=='all'
           ? <button type="button" className="button light small" onClick={()=>setInviteFilter('all')}>Show all</button>
           : <>
-             <button type="button" className="button light small" onClick={()=>setView('search')}>Search people</button>
+             <button type="button" className="button light small" onClick={()=>navigateTo('search')}>Search people</button>
              <button type="button" className="button small" onClick={openComposeInvite}>+ Send invitation</button>
             </>}
         </div>
@@ -4072,7 +5401,7 @@ export default function App(){
        <div className="empty">
         <b>You're currently on an active team ({project.name}).</b>
         <p className="muted">Team recommendations appear when you're looking to join a new crew. Open My project to inspect your team's combined offered, required, optional, and prohibited roles.</p>
-        <button type="button" className="button light small" onClick={()=>setView('project')}>Open My project</button>
+        <button type="button" className="button light small" onClick={()=>navigateTo('project')}>Open My project</button>
        </div>
       ):(
        <>
@@ -4148,7 +5477,7 @@ export default function App(){
             ? <button type="button" className="button light small" onClick={()=>setTeamFilterMode('all')}>Show all matches</button>
             : <>
                <button type="button" className="button light small" onClick={()=>openProfileEditor(user)}>Update my roles</button>
-               <button type="button" className="button small" onClick={()=>setView('search')}>Search people</button>
+               <button type="button" className="button small" onClick={()=>navigateTo('search')}>Search people</button>
               </>}
           </div>
          </div>
@@ -4456,7 +5785,7 @@ export default function App(){
          <div className="idea-box"><b>Project idea</b><p>{project.idea}</p></div>
          <div className="actions">
           <button type="button" className="button light small" onClick={openNominateModal}>+ Propose person to vote</button>
-          <button type="button" className="button ghost small" onClick={()=>setView('search')}>Browse Search people</button>
+          <button type="button" className="button ghost small" onClick={()=>navigateTo('search')}>Browse Search people</button>
          </div>
         </section>
 
@@ -4468,7 +5797,9 @@ export default function App(){
           </div>
           <div className="actions">
            {token&&(
-            <button type="button" className="button ghost small" onClick={()=>loadCurrentProject(token)}>Refresh</button>
+            <button type="button" className="button ghost small" disabled={projectRefreshing} onClick={()=>loadCurrentProject(token,{manual:true})}>
+             {projectRefreshing?'Refreshing...':'Refresh'}
+            </button>
            )}
            <button type="button" className="button small" onClick={openNominateModal}>+ Propose</button>
           </div>
@@ -4508,12 +5839,22 @@ export default function App(){
 
                {candMatch?.eligible&&(
                 <div className="vote-fit-strip">
+                 <span className={`match-type-badge ${j.origin==='proposal'?'opt':'req'}`}>
+                  {j.origin==='proposal'?'Team proposal · sends invite':'Join request · joins on Yes'}
+                 </span>
                  <span className={`match-type-badge ${candMatch.fillsRequired?'req':'opt'}`}>
                   {candMatch.fillsRequired?'Fills required role':'Fills optional role'}
                  </span>
                  <small>
                   {candMatchedRoles.slice(0,3).join(', ')}
                  </small>
+                </div>
+               )}
+               {!candMatch?.eligible&&(
+                <div className="vote-fit-strip">
+                 <span className={`match-type-badge ${j.origin==='proposal'?'opt':'req'}`}>
+                  {j.origin==='proposal'?'Team proposal · sends invite':'Join request · joins on Yes'}
+                 </span>
                 </div>
                )}
 
@@ -4587,119 +5928,202 @@ export default function App(){
            </div>
           )}
          {!token&&<button type="button" className="button ghost small" onClick={addDemoJoinRequest}>Add a sample join request</button>}
-         <p className="muted tiny">Once <b>{neededYes}</b> {neededYes===1?'member votes':'members vote'} yes, the candidate joins automatically and the team's combined roles refresh. If everyone votes without a majority, the vote closes.</p>
+         <p className="muted tiny">Once <b>{neededYes}</b> {neededYes===1?'member votes':'members vote'} yes, join requests add the person directly while team proposals send them a team invitation. If everyone votes without a majority, the vote closes.</p>
         </section>
        </div>
 
        <section className="panel inline-chat-panel">
-        <div className="chat-head">
-         <div>
-          <h2>Active project chat</h2>
-          <small>{project.members.map(m=>m.username).join(', ')}  ·  {totalMembers} {totalMembers===1?'member':'members'}</small>
-         </div>
-         <div className="actions">
-          {token&&(
-           <button type="button" className="button ghost small" disabled={chatLoading} onClick={()=>loadProjectMessages(project.id,token,false)}>
-            {chatLoading?'Loading...':'Refresh'}
-           </button>
-          )}
-          <button type="button" className="button light small" onClick={openProjectChat}>Full view</button>
-         </div>
-        </div>
-        {chatError&&<div className="chat-error-bar">{chatError}</div>}
-        <div className="chat-log inline-chat-log" ref={inlineChatLogRef}>
-         {chatLoading&&!activeProjectMessages.length?(
-          <div className="chat-empty-state">Loading project messages...</div>
-         ):activeProjectMessages.length?(
-          activeProjectMessages.map(m=>{
-           if(m.kind==='system'){
-            return (
-             <div className="chat-system-pill" key={m.id}>
-              <span>{m.body}</span>
-              {m.createdAt&&<time>{formatChatTime(m.createdAt)}</time>}
+        {(()=>{
+         const projMeta=roomE2eeMeta[`project:${project.id}`]||null;
+         const needsUnlock=Boolean(token&&e2eeStatus==='needs_unlock');
+         return (
+          <>
+           <div className="chat-head">
+            <div>
+             <div className="chat-head-title">
+              <h2>Active project chat</h2>
+              <span className={`e2ee-pill${needsUnlock?' locked':projMeta?.missingPublicKeyNames?.length?' warn':''}`} title={e2eeFingerprint?`Key fingerprint: ${e2eeFingerprint}`:'ECDH P-256 + AES-256-GCM'}>
+               {needsUnlock?'🔑 Key locked':projMeta?.keyVersion?`🔒 End-to-end encrypted · v${projMeta.keyVersion}`:'🔒 End-to-end encrypted'}
+              </span>
              </div>
-            );
-           }
-           const isMine=(m.senderId&&m.senderId===user.id)||m.senderName===user.username;
-           const senderAvatar=m.senderAvatarUrl||m.avatar_url||project.members.find(mb=>mb.id===m.senderId||mb.username===m.senderName)?.avatar_url||null;
-           return (
-            <div className={isMine?'chat-row mine':'chat-row'} key={m.id}>
-             {!isMine&&<UserAvatar name={m.senderName||'M'} avatarUrl={senderAvatar} className="chat-avatar"/>}
-             <div className={isMine?'bubble mine':'bubble'}>
-              <div className="bubble-meta">
-               <b>{isMine?'You':m.senderName}</b>
-               {m.createdAt&&<time>{formatChatTime(m.createdAt)}</time>}
-              </div>
-              <p>{m.body}</p>
-             </div>
+             <small>{project.members.map(m=>m.username).join(', ')}  ·  {totalMembers} {totalMembers===1?'member':'members'}</small>
             </div>
-           );
-          })
-         ):(
-          <div className="chat-empty-state">
-           <b>Start the conversation</b>
-           <span>Say hello to your teammates and coordinate your next milestone.</span>
-          </div>
-         )}
-        </div>
-        <form className="chat-send" onSubmit={e=>{e.preventDefault();sendProjectMessage(message);}}>
-         <input
-          value={message}
-          maxLength={2000}
-          disabled={chatSending}
-          onChange={e=>setMessage(e.target.value)}
-          placeholder={`Message ${project.name}...`}
-         />
-         <button type="submit" className="button" disabled={chatSending||!message.trim()}>
-          {chatSending?'Sending...':'Send'}
-         </button>
-        </form>
-        <div className="chat-safety">
-         {token
-          ? (chatPersisted===false
-             ? 'Live team chat is synced across all active members in this server session. Run the project_messages SQL in Supabase to persist history across restarts.'
-             : 'Live team chat synced automatically with your active project members. Keep private contact details safe.')
-          : 'Demo mode: messages are saved locally in this browser.'}
-        </div>
+            <div className="actions">
+             {token&&(
+              <button type="button" className="button ghost small" disabled={chatLoading} onClick={()=>loadProjectMessages(project.id,token,false)}>
+               {chatLoading?'Loading...':'Refresh'}
+              </button>
+             )}
+             <button type="button" className="button light small" onClick={openProjectChat}>Full view</button>
+            </div>
+           </div>
+           {needsUnlock&&(
+            <div className="chat-unlock-banner">
+             <div><b>Unlock your encryption key</b> to decrypt and send messages in this browser session.</div>
+             <form className="chat-unlock-form" onSubmit={unlockWithPassphrase}>
+              <input
+               type="password"
+               value={e2eeUnlockPassword}
+               onChange={e=>setE2eeUnlockPassword(e.target.value)}
+               placeholder="Enter account password..."
+               disabled={e2eeUnlockBusy}
+              />
+              <button type="submit" className="button small" disabled={e2eeUnlockBusy||!e2eeUnlockPassword}>
+               {e2eeUnlockBusy?'Unlocking...':'Unlock'}
+              </button>
+              <button type="button" className="button ghost small" disabled={e2eeUnlockBusy||!e2eeUnlockPassword} onClick={resetChatKeyWithPassphrase}>
+               New key
+              </button>
+             </form>
+             {e2eeUnlockError&&<div className="tiny-muted" style={{color:'#8a2c24'}}>{e2eeUnlockError}</div>}
+            </div>
+           )}
+           {token&&!needsUnlock&&projMeta?.missingPublicKeyNames?.length>0&&(
+            <div className="chat-unlock-banner">
+             <span>Waiting for {projMeta.missingPublicKeyNames.join(', ')} to sign in once so their encryption key is ready for new messages.</span>
+            </div>
+           )}
+           {chatError&&<div className="chat-error-bar">{chatError}</div>}
+           <div className="chat-log inline-chat-log" ref={inlineChatLogRef}>
+            {chatLoading&&!activeProjectMessages.length?(
+             <div className="chat-empty-state">Loading encrypted messages...</div>
+            ):activeProjectMessages.length?(
+             activeProjectMessages.map(m=>{
+              if(m.kind==='system'){
+               return (
+                <div className="chat-system-pill" key={m.id}>
+                 <span>{m.body}</span>
+                 {m.createdAt&&<time>{formatChatTime(m.createdAt)}</time>}
+                </div>
+               );
+              }
+              const isMine=(m.senderId&&m.senderId===user.id)||m.senderName===user.username;
+              const senderAvatar=m.senderAvatarUrl||m.avatar_url||project.members.find(mb=>mb.id===m.senderId||mb.username===m.senderName)?.avatar_url||null;
+              return (
+               <div className={isMine?'chat-row mine':'chat-row'} key={m.id}>
+                {!isMine&&<UserAvatar name={m.senderName||'M'} avatarUrl={senderAvatar} className="chat-avatar"/>}
+                <div className={isMine?'bubble mine':'bubble'}>
+                 <div className="bubble-meta">
+                  <b>{isMine?'You':m.senderName}</b>
+                  {m.createdAt&&<time>{formatChatTime(m.createdAt)}</time>}
+                 </div>
+                 <p>{m.body}</p>
+                </div>
+               </div>
+              );
+             })
+            ):(
+             <div className="chat-empty-state">
+              <b>Start the encrypted conversation</b>
+              <span>Say hello to your teammates. Only current project members hold the decryption key.</span>
+             </div>
+            )}
+           </div>
+           <form className="chat-send" onSubmit={e=>{e.preventDefault();sendProjectMessage(message);}}>
+            <input
+             value={message}
+             maxLength={2000}
+             disabled={chatSending||needsUnlock}
+             onChange={e=>setMessage(e.target.value)}
+             placeholder={needsUnlock?'Unlock your key above to message...':`Message ${project.name}...`}
+            />
+            <button type="submit" className="button" disabled={chatSending||needsUnlock||!message.trim()}>
+             {chatSending?'Encrypting...':'Send'}
+            </button>
+           </form>
+           <div className="chat-safety">
+            {token
+             ? (chatPersisted===false
+                ? 'End-to-end encrypted (ECDH P-256 + AES-256-GCM). Run the latest supabase/schema.sql to persist ciphertext history across server restarts.'
+                : 'End-to-end encrypted (ECDH P-256 + AES-256-GCM). Only active teammates hold the room key, and the key rotates whenever a member leaves.')
+             : 'Demo mode: messages are encrypted in-browser with Web Crypto AES-256-GCM.'}
+           </div>
+          </>
+         );
+        })()}
        </section>
       </>
      );
-    })():<div className="empty"><b>No active team yet.</b><p className="muted">Accept an invitation to form a team, or request to join one in Team suggestions.</p><button type="button" className="button light small" onClick={()=>setView('teams')}>Browse Team suggestions</button></div>)}
+    })():<div className="empty"><b>No active team yet.</b><p className="muted">Accept an invitation to form a team, or request to join one in Team suggestions.</p><button type="button" className="button light small" onClick={()=>navigateTo('teams')}>Browse Team suggestions</button></div>)}
 
     {view==='messages'&&(()=>{
-     const isLiveProjectThread=Boolean(activeThread?.kind==='project'&&project&&activeThread.projectId===project.id);
-     const shownMessages=isLiveProjectThread
-      ? activeProjectMessages
-      : (activeThread?.messages||[]).map((m,i)=>({
-         id:m.id||`local-${i}`,
-         senderId:m.senderId||null,
-         senderName:m.senderName||m.from||'Member',
-         body:m.body??m.text??'',
-         kind:m.kind||(m.from==='ProjectCrew'?'system':'message'),
-         createdAt:m.createdAt||null
-        }));
+     const isProjectThread=Boolean(activeThread?.kind==='project'&&activeThread?.projectId);
+     const threadProject=isProjectThread
+      ? (projects.find(p=>p.id===activeThread.projectId)||(project?.id===activeThread.projectId?project:{id:activeThread.projectId,name:activeThread.name,idea:activeThread.idea,status:activeThread.projectStatus||'completed',members:activeThread.members||[],allMembers:activeThread.members||[]}))
+      : null;
+     const isActiveProjectThread=Boolean(isProjectThread&&(threadProject?.status==='active'||project?.id===activeThread?.projectId));
+     const isDirectThread=Boolean(activeThread?.kind==='direct'&&activeThread?.conversationId);
+     const isInviteChatThread=Boolean(activeThread?.kind==='chat-only'&&activeThread?.inviteId);
+     const directPartner=isDirectThread?(activeThread?.members?.find(m=>m.id!==user?.id)||null):null;
+     const invitePartner=isInviteChatThread?(activeThread?.members?.find(m=>m.id!==user?.id)||null):null;
+     const otherPartner=directPartner||invitePartner;
+     const linkedInvite=isInviteChatThread?inbox.find(i=>i.id===activeThread.inviteId):null;
+     const shownMessages=isProjectThread
+      ? activeThreadProjectMessages
+      : isDirectThread
+       ? activeDirectThreadMessages
+       : isInviteChatThread
+        ? activeInviteThreadMessages
+        : (activeThread?.messages||[]).map((m,i)=>({
+           id:m.id||`local-${i}`,
+           senderId:m.senderId||null,
+           senderName:m.senderName||m.from||'Member',
+           body:m.body??m.text??'',
+           kind:m.kind||(m.from==='ProjectCrew'?'system':'message'),
+           createdAt:m.createdAt||null
+          }));
+     const roomCacheKey=isProjectThread
+      ? `project:${activeThread.projectId}`
+      : isDirectThread
+       ? `direct:${activeThread.conversationId}`
+       : isInviteChatThread
+        ? `invite:${activeThread.inviteId}`
+        : '';
+     const roomMeta=roomCacheKey?(roomE2eeMeta[roomCacheKey]||null):null;
+     const needsUnlock=Boolean(token&&e2eeStatus==='needs_unlock'&&(isProjectThread||isDirectThread||isInviteChatThread));
+     const canAcceptLinkedInvite=Boolean(
+      linkedInvite&&
+      linkedInvite.recipientId===user?.id&&
+      (linkedInvite.status==='pending'||linkedInvite.status==='chat_only')
+     );
+     const isInviteClosed=Boolean(linkedInvite&&(linkedInvite.status==='passed'||linkedInvite.status==='accepted'||linkedInvite.status==='expired'));
+     const threadMembers=isProjectThread
+      ? (threadProject?.members?.length?threadProject.members:(activeThread?.members||[]))
+      : (activeThread?.members||[]);
      return (
       <>
        <div className="welcome">
         <div>
-         <div className="eyebrow">Messages</div>
+         <div className="eyebrow">Encrypted Messages</div>
          <h1>Conversations.</h1>
-         <p>Chat with your active project team in real time, or use "Chat first" before forming a group.</p>
+         <p>End-to-end encrypted active &amp; past project rooms, 1-on-1 teammate chats, and "Chat first" invitation threads.</p>
         </div>
-        {project&&(
-         <div className="actions">
-          <button type="button" className="button light small" onClick={()=>setView('project')}>Back to My project</button>
-         </div>
-        )}
+        <div className="actions">
+         <button type="button" className="button ghost small" onClick={()=>navigateTo('invites')}>Invitations</button>
+         <button type="button" className="button ghost small" onClick={()=>navigateTo('projects')}>Your projects</button>
+         {project&&(
+          <button type="button" className="button light small" onClick={()=>navigateTo('project')}>Back to My project</button>
+         )}
+        </div>
        </div>
        {threads.length?(
         <div className="chat-layout">
          <aside className="panel thread-list">
           {threads.map(t=>{
            const isProj=t.kind==='project';
+           const isDir=t.kind==='direct';
+           const tp=isProj?projects.find(p=>p.id===t.projectId):null;
+           const projStatus=tp?.status||t.projectStatus||(t.projectId===project?.id?'active':'completed');
            const title=isProj
-            ? (t.name||project?.name||'Active project')
+            ? (tp?.name||t.name||project?.name||'Project chat')
             : (t.members.find(m=>m.id!==user.id)?.username||'Direct chat');
+           const subLabel=isProj
+            ? (projStatus==='active'
+               ? `🔒 Active project · ${(t.members||[]).length} members`
+               : `🔒 ${projStatus==='completed'?'Completed':'Dissolved'} project`)
+            : isDir
+             ? '🔒 Past teammate · Direct'
+             : '🔒 Chat first';
            return (
             <button
              type="button"
@@ -4708,10 +6132,12 @@ export default function App(){
              onClick={()=>{
               setSelectedThread(t.id);
               if(isProj&&token&&t.projectId)loadProjectMessages(t.projectId,token,false);
+              if(isDir&&token&&t.conversationId)loadDirectMessages(t.conversationId,token,false);
+              if(!isProj&&!isDir&&token&&t.inviteId)loadInviteMessages(t.inviteId,token,false);
              }}
             >
              <span className="thread-title">{title}</span>
-             <small>{isProj?`Project chat · ${(t.members||[]).length} members`:'Chat first'}</small>
+             <small>{subLabel}</small>
             </button>
            );
           })}
@@ -4719,32 +6145,116 @@ export default function App(){
          <section className="panel chat-panel">
           <div className="chat-head">
            <div>
-            <b>
-             {isLiveProjectThread
-              ? (project.name||'Active project')
-              : (activeThread?.members.filter(m=>m.id!==user.id).map(m=>m.username).join(', ')||'Conversation')}
-            </b>
+            <div className="chat-head-title">
+             <b>
+              {isProjectThread
+               ? (threadProject?.name||activeThread?.name||'Project chat')
+               : (activeThread?.members.filter(m=>m.id!==user.id).map(m=>m.username).join(', ')||'Conversation')}
+             </b>
+             <span className={`e2ee-pill${needsUnlock?' locked':roomMeta?.missingPublicKeyNames?.length?' warn':''}`} title={e2eeFingerprint?`Key fingerprint: ${e2eeFingerprint}`:'ECDH P-256 + AES-256-GCM'}>
+              {needsUnlock?'🔑 Key locked':roomMeta?.keyVersion?`🔒 End-to-end encrypted · v${roomMeta.keyVersion}`:'🔒 End-to-end encrypted'}
+             </span>
+            </div>
             <small>
-             {isLiveProjectThread
-              ? `Active team: ${project.members.map(m=>m.username).join(', ')}`
-              : 'Chat first  |  no active project'}
+             {isProjectThread
+              ? `${isActiveProjectThread?'Active team':(threadProject?.status==='completed'?'Completed project':'Dissolved project')}: ${threadMembers.map(m=>m.username).join(', ')}`
+              : isDirectThread
+               ? (activeThread?.sharedProjects?.length
+                  ? `Worked together on ${activeThread.sharedProjects.map(sp=>sp.name).join(', ')}`
+                  : 'Past teammate direct chat')
+               : 'Chat first · no active project formed yet'}
             </small>
            </div>
-           {isLiveProjectThread&&token&&(
-            <button
-             type="button"
-             className="button ghost small"
-             disabled={chatLoading}
-             onClick={()=>loadProjectMessages(project.id,token,false)}
-            >
-             {chatLoading?'Loading...':'Refresh'}
-            </button>
-           )}
+           <div className="actions">
+            {isProjectThread&&!isActiveProjectThread&&!project&&threadProject&&(
+             <button type="button" className="button light small" onClick={()=>openContinueModal({project:threadProject})}>
+              Continue group
+             </button>
+            )}
+            {isDirectThread&&directPartner&&!project&&(
+             <button type="button" className="button light small" onClick={()=>openContinueModal({person:directPartner})}>
+              Continue together
+             </button>
+            )}
+            {(isDirectThread||isInviteChatThread)&&otherPartner&&(
+             <button type="button" className="button danger-ghost small" onClick={()=>openBlockConfirm(otherPartner)}>
+              Block user
+             </button>
+            )}
+            {token&&(isProjectThread||isDirectThread||isInviteChatThread)&&(
+             <button
+              type="button"
+              className="button ghost small"
+              disabled={chatLoading}
+              onClick={()=>{
+               if(isProjectThread)loadProjectMessages(activeThread.projectId,token,false);
+               else if(isDirectThread)loadDirectMessages(activeThread.conversationId,token,false);
+               else if(isInviteChatThread)loadInviteMessages(activeThread.inviteId,token,false);
+              }}
+             >
+              {chatLoading?'Loading...':'Refresh'}
+             </button>
+            )}
+           </div>
           </div>
-          {isLiveProjectThread&&chatError&&<div className="chat-error-bar">{chatError}</div>}
+          {isInviteChatThread&&(linkedInvite?.idea||activeThread?.idea)&&(
+           <div className="chat-invite-pitch">
+            <div>
+             <div className="eyebrow">Invite pitch</div>
+             <p>{linkedInvite?.idea||activeThread.idea}</p>
+            </div>
+            {canAcceptLinkedInvite&&(
+             <div className="actions">
+              <button
+               type="button"
+               className="button light small"
+               disabled={respondingId===linkedInvite.id}
+               onClick={()=>respond(linkedInvite,'pass')}
+              >
+               {respondingId===linkedInvite.id?'Saving...':'Pass'}
+              </button>
+              <button
+               type="button"
+               className="button small"
+               disabled={respondingId===linkedInvite.id}
+               onClick={()=>respond(linkedInvite,'accept')}
+              >
+               {respondingId===linkedInvite.id?'Working...':(linkedInvite.projectId?(linkedInvite.approvedProposal?'Accept & join team':'Request to join'):'Accept & start')}
+              </button>
+             </div>
+            )}
+           </div>
+          )}
+          {needsUnlock&&(
+           <div className="chat-unlock-banner">
+            <div><b>Unlock your encryption key</b> to read or send encrypted messages in this browser session.</div>
+            <form className="chat-unlock-form" onSubmit={unlockWithPassphrase}>
+             <input
+              type="password"
+              value={e2eeUnlockPassword}
+              onChange={e=>setE2eeUnlockPassword(e.target.value)}
+              placeholder="Enter account password..."
+              disabled={e2eeUnlockBusy}
+             />
+             <button type="submit" className="button small" disabled={e2eeUnlockBusy||!e2eeUnlockPassword}>
+              {e2eeUnlockBusy?'Unlocking...':'Unlock'}
+             </button>
+             <button type="button" className="button ghost small" disabled={e2eeUnlockBusy||!e2eeUnlockPassword} onClick={resetChatKeyWithPassphrase}>
+              New key
+             </button>
+            </form>
+            {e2eeUnlockError&&<div className="tiny-muted" style={{color:'#8a2c24'}}>{e2eeUnlockError}</div>}
+           </div>
+          )}
+          {token&&!needsUnlock&&roomMeta?.missingPublicKeyNames?.length>0&&(
+           <div className="chat-unlock-banner">
+            <span>Waiting for {roomMeta.missingPublicKeyNames.join(', ')} to sign in once so their encryption key is registered.</span>
+           </div>
+          )}
+          {(isProjectThread||isDirectThread||isInviteChatThread)&&chatError&&<div className="chat-error-bar">{chatError}</div>}
           <div className="chat-log" ref={chatLogRef}>
-           {isLiveProjectThread&&chatLoading&&!shownMessages.length?(
-            <div className="chat-empty-state">Loading project messages...</div>
+           {(isProjectThread||isDirectThread||isInviteChatThread)&&chatLoading&&!shownMessages.length?(
+            <div className="chat-empty-state">Loading encrypted messages...</div>
            ):shownMessages.length?(
             shownMessages.map(m=>{
              if(m.kind==='system'){
@@ -4773,7 +6283,13 @@ export default function App(){
            ):(
             <div className="chat-empty-state">
              <b>No messages yet</b>
-             <span>Write the first message below to get the conversation going.</span>
+             <span>
+              {isInviteChatThread
+               ? 'Start an end-to-end encrypted chat to discuss scope before forming a team.'
+               : isDirectThread
+                ? 'Continue chatting with your former teammate about new ideas or next steps.'
+                : 'Write the first encrypted message below to get the conversation going.'}
+             </span>
             </div>
            )}
           </div>
@@ -4781,24 +6297,48 @@ export default function App(){
            <input
             value={message}
             maxLength={2000}
-            disabled={isLiveProjectThread&&chatSending}
+            disabled={chatSending||needsUnlock||isInviteClosed}
             onChange={e=>setMessage(e.target.value)}
-            placeholder="Write a message..."
+            placeholder={
+             isInviteClosed
+              ? 'This invitation is closed.'
+              : needsUnlock
+               ? 'Unlock your encryption key above first...'
+               : isDirectThread&&directPartner
+                ? `Message ${directPartner.username}...`
+                : 'Write an encrypted message...'
+            }
            />
-           <button type="submit" className="button" disabled={(isLiveProjectThread&&chatSending)||!message.trim()}>
-            {isLiveProjectThread&&chatSending?'Sending...':'Send'}
+           <button type="submit" className="button" disabled={chatSending||needsUnlock||isInviteClosed||!message.trim()}>
+            {chatSending?'Encrypting...':'Send'}
            </button>
           </form>
           <div className="chat-safety">
-           {isLiveProjectThread&&token
-            ? (chatPersisted===false
-               ? 'Live team chat is synced across signed-in teammates this session. Create public.project_messages in Supabase to save history across restarts.'
-               : 'Live team chat is synced automatically with all current project members. Avoid sharing private contact details.')
-            : 'Demo / chat-first messages stay in this browser and are not end-to-end encrypted.'}
+           {token
+            ? (isProjectThread
+               ? (chatPersisted===false
+                  ? 'End-to-end encrypted (ECDH P-256 + AES-256-GCM). Run the latest supabase/schema.sql to persist history across restarts.'
+                  : isActiveProjectThread
+                   ? 'End-to-end encrypted (ECDH P-256 + AES-256-GCM). Only active project members hold the room key.'
+                   : 'End-to-end encrypted (ECDH P-256 + AES-256-GCM). Past team chat stays open so you can catch up or start a next project.')
+               : isDirectThread
+                ? (directChatPersisted===false
+                   ? 'End-to-end encrypted (ECDH P-256 + AES-256-GCM). Run the latest supabase/schema.sql to persist direct chats across restarts.'
+                   : 'End-to-end encrypted (ECDH P-256 + AES-256-GCM). Private 1-on-1 room for past teammates.')
+                : (inviteChatPersisted===false
+                   ? 'End-to-end encrypted (ECDH P-256 + AES-256-GCM) between sender and recipient. Run the latest supabase/schema.sql to save across restarts.'
+                   : 'End-to-end encrypted (ECDH P-256 + AES-256-GCM). Only you and the other invite participant can read these messages.'))
+            : 'Demo mode: messages are encrypted locally in your browser with Web Crypto AES-256-GCM.'}
           </div>
          </section>
         </div>
-       ):<div className="empty"><b>No conversations yet.</b><p className="muted">Accept an invitation to open your active project chat, or choose "Chat first" on an invite.</p></div>}
+       ):(
+        <div className="empty">
+         <b>No conversations yet.</b>
+         <p className="muted">Accept an invitation to open your active project chat, choose "Chat first" on an invitation, or message a past teammate from Your projects.</p>
+         <button type="button" className="button light small" onClick={()=>navigateTo('invites')}>Open Invitations</button>
+        </div>
+       )}
       </>
      );
     })()}
@@ -4809,12 +6349,12 @@ export default function App(){
        <div>
         <div className="eyebrow">History</div>
         <h1>Your projects.</h1>
-        <p>Chronological timeline of your teams. You can only rate teammates whose time on a project overlapped with yours.</p>
+        <p>Chronological timeline of your teams. Keep chatting with past groups, message former teammates, or continue building together.</p>
        </div>
        {token&&(
         <div className="actions">
-         <button type="button" className="button ghost small" disabled={historyLoading} onClick={()=>loadProjectHistory(token)}>
-          {historyLoading?'Refreshing...':'Refresh'}
+         <button type="button" className="button ghost small" disabled={historyLoading||pastTeammatesLoading} onClick={()=>{loadProjectHistory(token);loadPastTeammates(token);}}>
+          {historyLoading||pastTeammatesLoading?'Refreshing...':'Refresh'}
          </button>
         </div>
        )}
@@ -4823,7 +6363,7 @@ export default function App(){
        <div className="people-grid">
         {projects.map(p=>{
          const leftEarly=Boolean(p.myMembership?.leftAt||(p.leftMemberIds||[]).includes(user.id));
-         const wasKicked=p.myMembership?.leftReason==='kicked';
+         const wasKicked=p.myMembership?.leftReason==='kicked'||p.leftReason==='kicked';
          const statusLabel=p.status==='active'
           ? (wasKicked?'Removed (3/5 vote) · Team active':leftEarly?'Left early · Team active':'Active')
           : (p.status==='completed'?'Completed':'Dissolved')+(wasKicked?' · Removed early':leftEarly?' · Left early':'');
@@ -4832,7 +6372,7 @@ export default function App(){
           : computeDemoRatingClassification(p);
          const pendingCount=cls.ratable.filter(t=>!(p.myRatings||{})[t.id]).length;
          const roster=p.allMembers?.length?p.allMembers:(p.members||[]);
-         const canContinue=p.status!=='active'&&!leftEarly&&!project;
+         const canContinue=p.status!=='active'&&!wasKicked&&!project;
          return (
           <article className="panel history-card" key={p.id}>
            <div className="history-card-head">
@@ -4860,10 +6400,13 @@ export default function App(){
            )}
            <div className="actions">
             {p.status==='active'&&!leftEarly&&(
-             <button type="button" className="button small" onClick={()=>setView('project')}>Open workspace</button>
+             <button type="button" className="button small" onClick={()=>navigateTo('project')}>Open workspace</button>
+            )}
+            {p.status!=='active'&&!wasKicked&&(
+             <button type="button" className="button ghost small" onClick={()=>openPastProjectChat(p)}>Team chat</button>
             )}
             {canContinue&&(
-             <button type="button" className="button light small" onClick={()=>continueGroup(p)}>Continue with this group</button>
+             <button type="button" className="button light small" onClick={()=>openContinueModal({project:p})}>Continue with this group</button>
             )}
             {cls.ratable.length>0&&(
              <button type="button" className={`button ${pendingCount>0?'light':'ghost'} small`} onClick={()=>openRatingsForProject(p)}>
@@ -4876,6 +6419,71 @@ export default function App(){
         })}
        </div>
       ):<div className="empty"><b>No project history yet.</b>Others see you as a <b>Newcomer</b> until you receive ratings from {MIN_RATED_PROJECTS_FOR_PUBLIC_RATING} projects. Your private matching rating is ★ {shownRating(user)}.</div>}
+
+      <section className="past-teammates-section">
+       <div className="sectionhead">
+        <div>
+         <div className="eyebrow">Past teammates</div>
+         <h2>People you've worked with</h2>
+         <p className="tiny-muted">Keep messaging people from your previous projects or team up again on something new.</p>
+        </div>
+        {project&&<span className="tag">Finish or leave active team to start a new one</span>}
+       </div>
+       {pastTeammatesLoading&&!displayedPastTeammates.length?(
+        <div className="empty compact-empty">Loading past teammates...</div>
+       ):displayedPastTeammates.length?(
+        <div className="people-grid">
+         {displayedPastTeammates.map(tm=>{
+          const tmPublic=shownPublicRating(tm);
+          const tmNewcomer=isNewcomerProfile(tm)||!tmPublic;
+          return (
+           <article className="panel teammate-card" key={tm.id}>
+            <div className="personhead">
+             <button type="button" className="personid" onClick={()=>openProfile(tm)}>
+              <UserAvatar person={tm} className="avatar"/>
+              <div>
+               <b className="person-name-row">{tm.username} {tmNewcomer&&<NewcomerBadge/>}</b>
+               <span>
+                {tmNewcomer?'Newcomer':`★ ${tmPublic}`} · {tm.completedProjects||0} proj
+               </span>
+              </div>
+             </button>
+             {tm.busyOnProject&&<span className="tag">In another team</span>}
+            </div>
+            {tm.skills?.length>0&&(
+             <div className="tags">
+              {tm.skills.slice(0,4).map(s=><i className="tag role-star-tag" key={s.role}>{s.role}</i>)}
+             </div>
+            )}
+            {tm.sharedProjects?.length>0&&(
+             <div className="tiny-muted">
+              Worked together on: {tm.sharedProjects.map(sp=>sp.name).join(', ')}
+             </div>
+            )}
+            <div className="actions">
+             <button type="button" className="button ghost small" onClick={()=>openProfile(tm)}>Profile</button>
+             <button type="button" className="button light small" onClick={()=>openDirectChatWithPerson(tm)}>Chat</button>
+             <button
+              type="button"
+              className="button small"
+              disabled={Boolean(project||tm.busyOnProject)}
+              title={project?'Leave or finish your active project first':tm.busyOnProject?`${tm.username} is currently in another active project`:'Start a new project together'}
+              onClick={()=>openContinueModal({person:tm})}
+             >
+              Continue together
+             </button>
+            </div>
+           </article>
+          );
+         })}
+        </div>
+       ):(
+        <div className="empty compact-empty">
+         <b>No past teammates yet.</b>
+         <p className="tiny-muted">Teammates you work with on projects will appear here so you can chat or team up again anytime.</p>
+        </div>
+       )}
+      </section>
      </>
     )}
 
@@ -4905,6 +6513,40 @@ export default function App(){
        notify={notify}
       />
       <section className="panel profile-view"><ProfileDetails person={user} isSelf/></section>
+
+      <section className="panel blocked-panel">
+       <div className="sectionhead">
+        <div>
+         <h2>Blocked users ({blockedUsers.length})</h2>
+         <p className="tiny-muted">Blocked people cannot send you invitations, join your votes, message you directly, or appear in your search and team suggestions.</p>
+        </div>
+       </div>
+       {blockedUsers.length?(
+        <div className="blocked-list">
+         {blockedUsers.map(b=>(
+          <div className="blocked-row" key={b.id}>
+           <div className="blocked-row-id">
+            <span className="person-avatar">{(b.username||'U').slice(0,2).toUpperCase()}</span>
+            <div>
+             <b>{b.username}</b>
+             {b.blockedAt&&<small className="tiny-muted"> · Blocked {formatTenureStamp(b.blockedAt)}</small>}
+            </div>
+           </div>
+           <button
+            type="button"
+            className="button ghost small"
+            disabled={blockBusyId===b.id}
+            onClick={()=>unblockUser(b.id,b.username)}
+           >
+            {blockBusyId===b.id?'Unblocking...':'Unblock'}
+           </button>
+          </div>
+         ))}
+        </div>
+       ):(
+        <p className="tiny-muted">You haven’t blocked anyone. You can block someone from their profile or direct chat.</p>
+       )}
+      </section>
      </>
     )}
    </main>
@@ -4913,6 +6555,8 @@ export default function App(){
     const viewingSelf=selected.id===user?.id;
     const selPublic=shownPublicRating(selected);
     const selNewcomer=isNewcomerProfile(selected)||!selPublic;
+    const isBlockedTarget=blockedIdSet.has(selected.id);
+    const isPastTeammate=displayedPastTeammates.some(t=>t.id===selected.id);
     return (
      <Modal onClose={()=>setModal('')}>
       <div className="profileModalHead">
@@ -4935,14 +6579,20 @@ export default function App(){
       </div>
       <div className="modalfoot">
        <button type="button" className="button ghost" onClick={()=>setModal('')}>Close</button>
-       {!viewingSelf&&project&&!project.members.some(m=>m.id===selected.id)&&(
+       {!viewingSelf&&!isBlockedTarget&&isPastTeammate&&(
+        <button type="button" className="button light" onClick={()=>openDirectChatWithPerson(selected)}>Direct chat</button>
+       )}
+       {!viewingSelf&&!isBlockedTarget&&isPastTeammate&&!project&&(
+        <button type="button" className="button light" onClick={()=>openContinueModal({person:selected})}>Continue together</button>
+       )}
+       {!viewingSelf&&!isBlockedTarget&&project&&!project.members.some(m=>m.id===selected.id)&&(
         (project.joinRequests||[]).some(j=>j.person?.id===selected.id)
-         ? <button type="button" className="button light" onClick={()=>{setModal('');setView('project');}}>View in vote queue</button>
+         ? <button type="button" className="button light" onClick={()=>{setModal('');navigateTo('project');}}>View in vote queue</button>
          : <button type="button" className="button light" disabled={nominateBusyId===selected.id} onClick={async()=>{await nominatePerson(selected);setModal('');}}>
             {nominateBusyId===selected.id?'Proposing...':'Propose for vote'}
            </button>
        )}
-       {!viewingSelf&&(!project||!project.members.some(m=>m.id===selected.id))&&(
+       {!viewingSelf&&!isBlockedTarget&&(!project||!project.members.some(m=>m.id===selected.id))&&(
         getInviteStateForPerson(selected.id)==='sent'
          ? <button type="button" className="button invite-sent-btn" onClick={()=>{setModal('');openInvites('sent');}}>View sent invite</button>
          : getInviteStateForPerson(selected.id)==='received'
@@ -4950,7 +6600,20 @@ export default function App(){
           : <button type="button" className="button" onClick={()=>invitePerson(selected)}>{project?'Invite to team':'Invite to project'}</button>
        )}
       </div>
-      {!viewingSelf&&<button className="textbtn report" onClick={showReport}>Report profile</button>}
+      {!viewingSelf&&(
+       <div className="actions" style={{justifyContent:'space-between',marginTop:10}}>
+        {isBlockedTarget?(
+         <button type="button" className="textbtn" disabled={blockBusyId===selected.id} onClick={()=>unblockUser(selected.id,selected.username)}>
+          {blockBusyId===selected.id?'Unblocking...':'Unblock user'}
+         </button>
+        ):(
+         <button type="button" className="textbtn danger-link" onClick={()=>openBlockConfirm(selected)}>
+          Block user
+         </button>
+        )}
+        <button type="button" className="textbtn report" onClick={showReport}>Report profile</button>
+       </div>
+      )}
      </Modal>
     );
    })()}
@@ -5263,8 +6926,8 @@ export default function App(){
 
    {modal==='nominate'&&project&&(
     <Modal onClose={()=>setModal('')}>
-     <h2>Propose someone to add by vote</h2>
-     <p>Pick an available member to put up for a majority team vote ({Math.floor(project.members.length/2)+1} of {project.members.length} yes needed). Your Yes vote is counted automatically.</p>
+     <h2>Propose someone to invite by vote</h2>
+     <p>Pick an available member to put up for a majority team vote ({Math.floor(project.members.length/2)+1} of {project.members.length} yes needed). If approved, they will receive a team invitation. Your Yes vote is counted automatically.</p>
      <div className="nominate-controls">
       <input
        value={nominateQuery}
@@ -5327,6 +6990,101 @@ export default function App(){
      </div>
      <div className="modalfoot">
       <button type="button" className="button ghost" onClick={()=>setModal('')}>Done</button>
+     </div>
+    </Modal>
+   )}
+
+   {modal==='continueProject'&&continueTarget&&(
+    <Modal onClose={()=>{setModal('');setContinueTarget(null);}}>
+     <h2>{continueTarget.mode==='project'?`Continue after ${continueTarget.sourceLabel}`:'Start a new project with past teammates'}</h2>
+     <p className="muted">Choose a name, write your updated idea, and pick which available past teammates to bring onto the new encrypted workspace.</p>
+     <label className="about-label">
+      Project name
+      <input
+       value={continueTarget.name}
+       maxLength={120}
+       onChange={e=>setContinueTarget(t=>t?{...t,name:e.target.value}:t)}
+       placeholder="Enter project name..."
+       autoFocus
+      />
+     </label>
+     <label className="about-label">
+      Project idea
+      <textarea
+       rows={3}
+       maxLength={500}
+       value={continueTarget.idea}
+       onChange={e=>setContinueTarget(t=>t?{...t,idea:e.target.value}:t)}
+       placeholder="What are you building next?"
+      />
+     </label>
+     <div className="about-label">
+      Teammates ({(continueTarget.selectedIds||[]).length} selected)
+      <div className="continue-member-list">
+       {continueTarget.options.map(opt=>{
+        const checked=(continueTarget.selectedIds||[]).includes(opt.id);
+        const optPublic=shownPublicRating(opt);
+        const optNewcomer=isNewcomerProfile(opt)||!optPublic;
+        return (
+         <label className={`continue-member-option${opt.busyOnProject?' disabled':''}`} key={opt.id}>
+          <input
+           type="checkbox"
+           checked={checked}
+           disabled={Boolean(opt.busyOnProject)}
+           onChange={()=>{
+            setContinueTarget(t=>{
+             if(!t)return t;
+             const curr=t.selectedIds||[];
+             const next=curr.includes(opt.id)?curr.filter(x=>x!==opt.id):[...curr,opt.id];
+             return {...t,selectedIds:next};
+            });
+           }}
+          />
+          <UserAvatar person={opt} className="person-avatar vote-avatar"/>
+          <span className="member-row-copy">
+           <b className="person-name-row">{opt.username} {optNewcomer&&<NewcomerBadge/>}</b>
+           <small>
+            {opt.busyOnProject
+             ? 'Currently in another active project'
+             : ((opt.skills||[]).slice(0,3).map(s=>s.role).join(' · ')||'Past teammate')}
+           </small>
+          </span>
+         </label>
+        );
+       })}
+      </div>
+     </div>
+     <div className="modalfoot">
+      <button type="button" className="button ghost" onClick={()=>{setModal('');setContinueTarget(null);}}>Cancel</button>
+      <button
+       type="button"
+       className="button"
+       disabled={continueBusy||!continueTarget.name.trim()||!(continueTarget.selectedIds||[]).length}
+       onClick={submitContinueProject}
+      >
+       {continueBusy?'Starting...':'Start project'}
+      </button>
+     </div>
+    </Modal>
+   )}
+
+   {modal==='blockConfirm'&&blockConfirmTarget&&(
+    <Modal onClose={()=>{setModal('');setBlockConfirmTarget(null);}}>
+     <h2>Block {blockConfirmTarget.username}?</h2>
+     <p>Are you sure you want to block <b>{blockConfirmTarget.username}</b>?</p>
+     <div className="modal-danger-note">
+      Blocking hides both of your profiles from suggestions, search, and team recommendations, closes any pending or "Chat first" invitations between you, and prevents direct messages or team invitations. You can unblock them anytime from <b>My profile</b>.
+     </div>
+     <div className="modalfoot">
+      <button type="button" className="button ghost" onClick={()=>{setModal('');setBlockConfirmTarget(null);}}>Cancel</button>
+      <button
+       type="button"
+       className="button vote-btn-no-active"
+       disabled={blockBusyId===blockConfirmTarget.id}
+       onClick={()=>blockUser(blockConfirmTarget)}
+      >
+       {blockBusyId===blockConfirmTarget.id?'Blocking...':`Block ${blockConfirmTarget.username}`}
+      </button>
      </div>
     </Modal>
    )}
