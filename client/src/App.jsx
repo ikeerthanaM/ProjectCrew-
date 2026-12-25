@@ -1464,11 +1464,57 @@ function TeamCard({team,onOpenTeam,onOpenMember,onRequestJoin,onWithdrawJoin,bus
  );
 }
 
+function getInitialTheme(){
+ if(typeof window==='undefined')return 'light';
+ try{
+  const saved=window.localStorage.getItem('pc-theme');
+  if(saved==='dark'||saved==='light')return saved;
+  return window.matchMedia?.('(prefers-color-scheme: dark)').matches?'dark':'light';
+ }catch{
+  return 'light';
+ }
+}
+
+function ThemeToggle({theme,onToggle,className=''}){
+ const isDark=theme==='dark';
+ return (
+  <button
+   type="button"
+   className={`theme-toggle ${className}`.trim()}
+   onClick={onToggle}
+   aria-label={isDark?'Switch to light mode':'Switch to dark mode'}
+   aria-pressed={isDark}
+   title={isDark?'Switch to light mode':'Switch to dark mode'}
+  >
+   {isDark?(
+    <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+     <circle cx="12" cy="12" r="4"/>
+     <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+    </svg>
+   ):(
+    <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+     <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+    </svg>
+   )}
+   <span>{isDark?'Light':'Dark'}</span>
+  </button>
+ );
+}
+
 function Modal({children,onClose}){
  return <div className="modalback" onMouseDown={e=>e.target===e.currentTarget&&onClose()}><div className="modal">{children}</div></div>;
 }
 
 export default function App(){
+ const [theme,setTheme]=useState(getInitialTheme);
+ const toggleTheme=()=>setTheme(prev=>prev==='dark'?'light':'dark');
+ useEffect(()=>{
+  if(typeof document==='undefined')return;
+  document.documentElement.setAttribute('data-theme',theme);
+  try{localStorage.setItem('pc-theme',theme);}catch{}
+  const meta=document.querySelector('meta[name="theme-color"]');
+  if(meta)meta.setAttribute('content',theme==='dark'?'#0f1512':'#315d4c');
+ },[theme]);
  const [user,setUser]=useState(()=>normalizePerson(load('pc-user',null)));
  const [people,setPeople]=useState(()=>{
   const stored=load('pc-people',null);
@@ -4764,6 +4810,7 @@ export default function App(){
  if(view==='auth'){
   return (
    <div className="auth-shell">
+    <ThemeToggle theme={theme} onToggle={toggleTheme} className="auth-theme-toggle"/>
     <section className="auth-card">
      <div className="brand"><BrandMark/><span>ProjectCrew</span></div>
      <div className="eyebrow">Find people who fit your project</div>
@@ -4840,6 +4887,7 @@ export default function App(){
        ? <span className="newcomer-top-pill" title="Your self-assessed ratings are used privately for matching until you receive ratings from 3 projects">Newcomer · {getRatedProjectsCount(user)}/{MIN_RATED_PROJECTS_FOR_PUBLIC_RATING} rated</span>
        : <span>Rating: ★ {shownRating(user)}</span>}
       {project&&<span className="busy-pill">On a project</span>}
+      <ThemeToggle theme={theme} onToggle={toggleTheme}/>
      </div>
     </header>
 
@@ -5975,7 +6023,7 @@ export default function App(){
                New key
               </button>
              </form>
-             {e2eeUnlockError&&<div className="tiny-muted" style={{color:'#8a2c24'}}>{e2eeUnlockError}</div>}
+             {e2eeUnlockError&&<div className="tiny-muted danger-text">{e2eeUnlockError}</div>}
             </div>
            )}
            {token&&!needsUnlock&&projMeta?.missingPublicKeyNames?.length>0&&(
@@ -6243,7 +6291,7 @@ export default function App(){
               New key
              </button>
             </form>
-            {e2eeUnlockError&&<div className="tiny-muted" style={{color:'#8a2c24'}}>{e2eeUnlockError}</div>}
+            {e2eeUnlockError&&<div className="tiny-muted danger-text">{e2eeUnlockError}</div>}
            </div>
           )}
           {token&&!needsUnlock&&roomMeta?.missingPublicKeyNames?.length>0&&(
