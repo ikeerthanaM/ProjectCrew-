@@ -266,10 +266,55 @@ const getPublicTeamRating=(teamProfile,members=[])=>{
   newcomerCount
  };
 };
+const dedupeById=list=>{
+ const seen=new Set();
+ const out=[];
+ for(const item of (list||[])){
+  if(!item)continue;
+  const key=item.id;
+  if(key!=null){
+   if(seen.has(key))continue;
+   seen.add(key);
+  }
+  out.push(item);
+ }
+ return out;
+};
+const sanitizeProject=p=>{
+ if(!p||typeof p!=='object')return p;
+ const members=dedupeById(p.members||[]);
+ const memberIds=new Set(members.map(m=>m.id).filter(Boolean));
+ const allMembers=Array.isArray(p.allMembers)&&p.allMembers.length?dedupeById(p.allMembers):p.allMembers;
+ const joinRequests=Array.isArray(p.joinRequests)
+  ? dedupeById(p.joinRequests).filter(j=>j?.person?.id&&!memberIds.has(j.person.id))
+  : p.joinRequests;
+ return {
+  ...p,
+  members,
+  ...(allMembers!==undefined?{allMembers}:{}),
+  ...(joinRequests!==undefined?{joinRequests}:{})
+ };
+};
+const sanitizeProjects=list=>(Array.isArray(list)?list:[]).map(sanitizeProject).filter(Boolean);
 const activeProject=(u,projects)=>projects.find(p=>p.status==='active'&&p.members.some(m=>m.id===u.id)&&!(p.leftMemberIds||[]).includes(u.id));
 const byRating=(a,b)=>numericRating(b)-numericRating(a)||(b.completedProjects||0)-(a.completedProjects||0);
-const persist=(key,value)=>localStorage.setItem(key,JSON.stringify(value));
-const load=(key,fallback)=>{try{return JSON.parse(localStorage.getItem(key))??fallback}catch{return fallback}};
+const isLargeInlineImage=v=>typeof v==='string'&&v.startsWith('data:image/')&&v.length>120000;
+const stripLargeInlineImages=(key,value)=>isLargeInlineImage(value)?null:value;
+const safeRemoveItem=key=>{try{localStorage.removeItem(key)}catch{}};
+const persist=(key,value)=>{
+ try{
+  localStorage.setItem(key,JSON.stringify(value));
+ }catch(err){
+  const isQuota=err?.name==='QuotaExceededError'||err?.name==='NS_ERROR_DOM_QUOTA_REACHED'||err?.code===22||err?.code===1014;
+  if(!isQuota)return;
+  try{
+   localStorage.setItem(key,JSON.stringify(value,stripLargeInlineImages));
+  }catch{
+   // Browser storage is full; keep state in memory without crashing the UI.
+  }
+ }
+};
+const load=(key,fallback)=>{try{const raw=localStorage.getItem(key);return raw==null?fallback:(JSON.parse(raw)??fallback)}catch{return fallback}};
 const demoUser=()=>({id:'demo-user',username:'JordanD',about:'',avatar_url:null,avatar_visibility:'public',allowedViewerIds:[],allowedViewers:[],rating:0,completedProjects:0,ratedProjectsCount:0,isNewcomer:true,ratingVisible:false,skills:[],requirements:[],optionalRequirements:[],prohibitedRoles:[],profileComplete:false});
 
 function BrandMark({className='mark'}){
@@ -318,7 +363,34 @@ function UserAvatar({person,name,avatarUrl,className='person-avatar',alt}){
 function readFileAsDataUrl(file){
  return new Promise((resolve,reject)=>{
   const reader=new FileReader();
-  reader.onload=()=>resolve(String(reader.result||''));
+  reader.onload=()=>{
+   const raw=String(reader.result||'');
+   if(!raw||typeof document==='undefined'||typeof Image==='undefined'){resolve(raw);return;}
+   const img=new Image();
+   img.onload=()=>{
+    try{
+     const maxDim=256;
+     const scale=Math.min(1,maxDim/Math.max(img.width||1,img.height||1));
+     const width=Math.max(1,Math.round((img.width||1)*scale));
+     const height=Math.max(1,Math.round((img.height||1)*scale));
+     const canvas=document.createElement('canvas');
+     canvas.width=width;
+     canvas.height=height;
+     const ctx=canvas.getContext('2d');
+     if(!ctx){resolve(raw);return;}
+     ctx.drawImage(img,0,0,width,height);
+     let compressed=canvas.toDataURL('image/webp',0.82);
+     if(!compressed||compressed.length>120000||!compressed.startsWith('data:image/webp')){
+      compressed=canvas.toDataURL('image/jpeg',0.8);
+     }
+     resolve(compressed&&compressed.length<raw.length?compressed:raw);
+    }catch{
+     resolve(raw);
+    }
+   };
+   img.onerror=()=>resolve(raw);
+   img.src=raw;
+  };
   reader.onerror=()=>reject(new Error('Could not read the selected image file.'));
   reader.readAsDataURL(file);
  });
@@ -1464,40 +1536,96 @@ function TeamCard({team,onOpenTeam,onOpenMember,onRequestJoin,onWithdrawJoin,bus
  );
 }
 
+const PALETTES=[
+ {id:'forest',label:'Forest',mode:'dark',desc:'Botanical slate & sage',themeColor:'#0f1512',swatches:['#0f1512','#3d8b65','#c9f36a']},
+ {id:'sage',label:'Sage Paper',mode:'light',desc:'Soft moss & warm paper',themeColor:'#eef3ec',swatches:['#eef3ec','#2e6149','#bce86a']},
+ {id:'sand',label:'Warm Sand',mode:'light',desc:'Parchment & terracotta',themeColor:'#f3ece1',swatches:['#f3ece1','#8c4d2e','#e5b972']},
+ {id:'ocean',label:'Ocean Slate',mode:'dark',desc:'Deep navy & sea-glass',themeColor:'#0e151d',swatches:['#0e151d','#2d7da6','#7ae2cf']},
+ {id:'dusk',label:'Dusk Plum',mode:'dark',desc:'Velvet plum & lavender',themeColor:'#15111a',swatches:['#15111a','#7c58a8','#e8b8d9']}
+];
+const PALETTE_BY_ID=Object.fromEntries(PALETTES.map(p=>[p.id,p]));
+
 function getInitialTheme(){
- if(typeof window==='undefined')return 'light';
+ if(typeof window==='undefined')return 'forest';
  try{
-  const saved=window.localStorage.getItem('pc-theme');
-  if(saved==='dark'||saved==='light')return saved;
-  return window.matchMedia?.('(prefers-color-scheme: dark)').matches?'dark':'light';
+  let saved=window.localStorage.getItem('pc-theme');
+  if(saved==='dark')saved='forest';
+  if(saved==='light')saved='sage';
+  if(saved&&PALETTE_BY_ID[saved])return saved;
+  return window.matchMedia?.('(prefers-color-scheme: light)').matches?'sage':'forest';
  }catch{
-  return 'light';
+  return 'forest';
  }
 }
 
-function ThemeToggle({theme,onToggle,className=''}){
- const isDark=theme==='dark';
+function ThemePicker({theme,onChange,className=''}){
+ const [open,setOpen]=useState(false);
+ const wrapRef=useRef(null);
+ const active=PALETTE_BY_ID[theme]||PALETTES[0];
+
+ useEffect(()=>{
+  if(!open)return;
+  const onDocClick=e=>{if(wrapRef.current&&!wrapRef.current.contains(e.target))setOpen(false);};
+  const onKey=e=>{if(e.key==='Escape')setOpen(false);};
+  document.addEventListener('mousedown',onDocClick);
+  document.addEventListener('keydown',onKey);
+  return ()=>{
+   document.removeEventListener('mousedown',onDocClick);
+   document.removeEventListener('keydown',onKey);
+  };
+ },[open]);
+
  return (
-  <button
-   type="button"
-   className={`theme-toggle ${className}`.trim()}
-   onClick={onToggle}
-   aria-label={isDark?'Switch to light mode':'Switch to dark mode'}
-   aria-pressed={isDark}
-   title={isDark?'Switch to light mode':'Switch to dark mode'}
-  >
-   {isDark?(
-    <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-     <circle cx="12" cy="12" r="4"/>
-     <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+  <div className={`theme-picker ${className}`.trim()} ref={wrapRef}>
+   <button
+    type="button"
+    className={`theme-toggle${open?' open':''}`}
+    onClick={()=>setOpen(o=>!o)}
+    aria-haspopup="menu"
+    aria-expanded={open}
+    aria-label={`Change color palette (current: ${active.label})`}
+    title="Choose color palette"
+   >
+    <span className="palette-dots" aria-hidden="true">
+     {active.swatches.map((hex,i)=><i key={i} style={{backgroundColor:hex}}/>)}
+    </span>
+    <span>{active.label}</span>
+    <svg className="theme-chevron" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+     <path d="M4 6l4 4 4-4"/>
     </svg>
-   ):(
-    <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-     <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
-    </svg>
+   </button>
+   {open&&(
+    <div className="theme-menu" role="menu" aria-label="Color palettes">
+     <div className="theme-menu-head">Choose palette</div>
+     {PALETTES.map(p=>{
+      const selected=p.id===active.id;
+      return (
+       <button
+        key={p.id}
+        type="button"
+        role="menuitemradio"
+        aria-checked={selected}
+        className={`theme-option${selected?' active':''}`}
+        onClick={()=>{onChange(p.id);setOpen(false);}}
+       >
+        <span className="theme-option-swatches" aria-hidden="true">
+         {p.swatches.map((hex,i)=><i key={i} style={{backgroundColor:hex}}/>)}
+        </span>
+        <span className="theme-option-copy">
+         <b>{p.label}</b>
+         <small>{p.mode==='dark'?'Dark':'Light'} · {p.desc}</small>
+        </span>
+        {selected&&(
+         <svg className="theme-check" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="M3.5 8.5l3 3 6-7"/>
+         </svg>
+        )}
+       </button>
+      );
+     })}
+    </div>
    )}
-   <span>{isDark?'Light':'Dark'}</span>
-  </button>
+  </div>
  );
 }
 
@@ -1507,20 +1635,21 @@ function Modal({children,onClose}){
 
 export default function App(){
  const [theme,setTheme]=useState(getInitialTheme);
- const toggleTheme=()=>setTheme(prev=>prev==='dark'?'light':'dark');
  useEffect(()=>{
   if(typeof document==='undefined')return;
-  document.documentElement.setAttribute('data-theme',theme);
-  try{localStorage.setItem('pc-theme',theme);}catch{}
+  const info=PALETTE_BY_ID[theme]||PALETTES[0];
+  document.documentElement.setAttribute('data-theme',info.id);
+  document.documentElement.setAttribute('data-mode',info.mode);
+  try{localStorage.setItem('pc-theme',info.id);}catch{}
   const meta=document.querySelector('meta[name="theme-color"]');
-  if(meta)meta.setAttribute('content',theme==='dark'?'#0f1512':'#315d4c');
+  if(meta)meta.setAttribute('content',info.themeColor);
  },[theme]);
  const [user,setUser]=useState(()=>normalizePerson(load('pc-user',null)));
  const [people,setPeople]=useState(()=>{
   const stored=load('pc-people',null);
-  return Array.isArray(stored)&&stored.length?stored.map(normalizePerson):SEED;
+  return Array.isArray(stored)&&stored.length?dedupeById(stored.map(normalizePerson)):SEED;
  });
- const [projects,setProjects]=useState(()=>load('pc-projects',[]));
+ const [projects,setProjects]=useState(()=>sanitizeProjects(load('pc-projects',[])));
  const [inbox,setInbox]=useState(()=>load('pc-inbox',seedInvites));
  const [threads,setThreads]=useState(()=>load('pc-threads',[]));
  const [token,setAuthToken]=useState(null);
@@ -2046,7 +2175,7 @@ export default function App(){
 
  const applySession=(result,messageText)=>{
   const normalized=normalizePerson(result.profile);
-  localStorage.removeItem('pc-user');
+  safeRemoveItem('pc-user');
   clearE2EEState();
   setAuthToken(result.token);
   setToken(result.token);
@@ -2099,7 +2228,7 @@ export default function App(){
   if(messageText)notify(messageText);
  };
 
- useEffect(()=>{if(user&&!token)persist('pc-user',user);else localStorage.removeItem('pc-user')},[user,token]);
+ useEffect(()=>{if(user&&!token)persist('pc-user',user);else safeRemoveItem('pc-user')},[user,token]);
  useEffect(()=>{if(!token)persist('pc-people',people)},[people,token]);
  useEffect(()=>{if(!token)persist('pc-projects',projects)},[projects,token]);
  useEffect(()=>{if(!token)persist('pc-inbox',inbox)},[inbox,token]);
@@ -2147,12 +2276,14 @@ export default function App(){
   };
  }).filter(Boolean);
 
+ const normalizeUniqueTeamMembers=rawMembers=>dedupeById(normalizeTeamMembers(rawMembers));
+
  const normalizeHistoryProject=raw=>{
   if(!raw)return null;
-  const members=normalizeTeamMembers(raw.members);
-  const allMembers=normalizeTeamMembers(raw.allMembers?.length?raw.allMembers:raw.members);
-  const ratableMembers=normalizeTeamMembers(raw.ratableMembers||[]);
-  const nonOverlappingMembers=normalizeTeamMembers(raw.nonOverlappingMembers||[]);
+  const members=normalizeUniqueTeamMembers(raw.members);
+  const allMembers=normalizeUniqueTeamMembers(raw.allMembers?.length?raw.allMembers:raw.members);
+  const ratableMembers=normalizeUniqueTeamMembers(raw.ratableMembers||[]);
+  const nonOverlappingMembers=normalizeUniqueTeamMembers(raw.nonOverlappingMembers||[]);
   return {
    ...raw,
    members,
@@ -2280,10 +2411,10 @@ export default function App(){
     handledClosedIdsRef.current.delete(raw.id);
    }
    activeProjectSnapshotRef.current={id:raw.id,name:raw.name};
-   const members=normalizeTeamMembers(raw.members);
-   const allMembers=normalizeTeamMembers(raw.allMembers?.length?raw.allMembers:raw.members);
-   const ratableMembers=normalizeTeamMembers(raw.ratableMembers||[]);
-   const nonOverlappingMembers=normalizeTeamMembers(raw.nonOverlappingMembers||[]);
+   const members=normalizeUniqueTeamMembers(raw.members);
+   const allMembers=normalizeUniqueTeamMembers(raw.allMembers?.length?raw.allMembers:raw.members);
+   const ratableMembers=normalizeUniqueTeamMembers(raw.ratableMembers||[]);
+   const nonOverlappingMembers=normalizeUniqueTeamMembers(raw.nonOverlappingMembers||[]);
    const teamProfile=raw.teamProfile||computeTeamProfile(members);
    let joinRequests=[];
    let votes={};
@@ -2696,8 +2827,8 @@ export default function App(){
   setExpiresAt(null);
   clearE2EEState();
   const storedPeople=load('pc-people',null);
-  setPeople(Array.isArray(storedPeople)&&storedPeople.length?storedPeople.map(normalizePerson):SEED);
-  setProjects(load('pc-projects',[]));
+  setPeople(Array.isArray(storedPeople)&&storedPeople.length?dedupeById(storedPeople.map(normalizePerson)):SEED);
+  setProjects(sanitizeProjects(load('pc-projects',[])));
   setInbox(load('pc-inbox',seedInvites));
   setThreads(load('pc-threads',[]));
   setDemoJoinRequests(load('pc-demo-team-reqs',[]));
@@ -2811,12 +2942,12 @@ export default function App(){
   const updated=normalizePerson(updatedRaw);
   if(!updated)return;
   setUser(updated);
-  setPeople(prev=>[...prev.filter(p=>p.id!==updated.id),updated]);
+  setPeople(prev=>prev.some(p=>p.id===updated.id)?prev.map(p=>p.id===updated.id?updated:p):prev);
   setProjects(prev=>prev.map(p=>{
    const hasMember=p.members?.some(m=>m.id===updated.id)||p.allMembers?.some(m=>m.id===updated.id);
    if(!hasMember)return p;
-   const nextMembers=(p.members||[]).map(m=>m.id===updated.id?{...m,avatar_url:updated.avatar_url}:m);
-   const nextAllMembers=(p.allMembers||[]).map(m=>m.id===updated.id?{...m,avatar_url:updated.avatar_url}:m);
+   const nextMembers=dedupeById((p.members||[]).map(m=>m.id===updated.id?{...m,avatar_url:updated.avatar_url}:m));
+   const nextAllMembers=dedupeById((p.allMembers||[]).map(m=>m.id===updated.id?{...m,avatar_url:updated.avatar_url}:m));
    return {
     ...p,
     members:nextMembers,
@@ -2859,10 +2990,10 @@ export default function App(){
    }
   }
   setUser(updated);
-  setPeople(prev=>[...prev.filter(p=>p.id!==updated.id),updated]);
+  setPeople(prev=>prev.some(p=>p.id===updated.id)?prev.map(p=>p.id===updated.id?updated:p):prev);
   setProjects(prev=>prev.map(p=>{
    if(!p.members?.some(m=>m.id===updated.id))return p;
-   const nextMembers=p.members.map(m=>m.id===updated.id?updated:m);
+   const nextMembers=dedupeById(p.members.map(m=>m.id===updated.id?updated:m));
    return {...p,members:nextMembers,teamProfile:computeTeamProfile(nextMembers)};
   }));
   if(token){
@@ -3417,14 +3548,19 @@ export default function App(){
    setThreads(prev=>prev.filter(t=>t.inviteId!==inv.id&&t.id!=='invite-'+inv.id));
    if(inv.projectId){
     const join={id:serverResult?.project?.joinRequest?.id||crypto.randomUUID(),person:user};
-    setProjects(prev=>prev.map(p=>p.id===inv.projectId?{...p,joinRequests:[...(p.joinRequests||[]),join]}:p));
+    setProjects(prev=>prev.map(p=>{
+     if(p.id!==inv.projectId)return p;
+     if((p.members||[]).some(m=>m.id===user?.id))return p;
+     if((p.joinRequests||[]).some(j=>j.person?.id===user?.id))return p;
+     return {...p,joinRequests:[...(p.joinRequests||[]),join]};
+    }));
     notify('You asked to join. Current members will vote.');
     return;
    }
    const serverTeam=serverResult?.project;
    const members=serverTeam?.members?.length
-    ? normalizeTeamMembers(serverTeam.members)
-    : [user,partner].map(normalizePerson);
+    ? normalizeUniqueTeamMembers(serverTeam.members)
+    : dedupeById([user,partner].map(normalizePerson));
    const p={
     ...(serverTeam||{}),
     id:serverTeam?.id||crypto.randomUUID(),
@@ -3482,7 +3618,7 @@ export default function App(){
   if(inv.projectId)return notify('Your teammate request is waiting for a group vote.');
   const recipient=inv.recipientProfile||personById(inv.recipientId);
   if(!recipient)return notify('This project is no longer active.');
-  const members=[user,recipient].map(normalizePerson);
+  const members=dedupeById([user,recipient].map(normalizePerson));
   const nextProject={id:crypto.randomUUID(),name:inv.idea.slice(0,48),idea:inv.idea,status:'active',members,teamProfile:computeTeamProfile(members),createdAt:Date.now()};
   setProjects(prev=>[nextProject,...prev]);
   ensureProjectThread(nextProject);
@@ -4372,7 +4508,7 @@ export default function App(){
     const created=await api(endpoint,{method:'POST',token,body:{name:cleanName,idea:cleanIdea,memberIds}});
     projectSyncEpochRef.current+=1;
     await loadCurrentProject(token);
-    if(created?.id)ensureProjectThread({...created,members:normalizeTeamMembers(created.members||[])});
+    if(created?.id)ensureProjectThread({...created,members:normalizeUniqueTeamMembers(created.members||[])});
     setModal('');
     setContinueTarget(null);
     navigateTo('project');
@@ -4381,8 +4517,8 @@ export default function App(){
     return;
    }
    const nowIso=new Date().toISOString();
-   const picked=continueTarget.options.filter(o=>memberIds.includes(o.id)).map(m=>({...normalizePerson(m),joinedAt:nowIso,leftAt:null,leftReason:null}));
-   const nextMembers=[{...user,joinedAt:nowIso,leftAt:null,leftReason:null},...picked];
+   const picked=continueTarget.options.filter(o=>memberIds.includes(o.id)&&o.id!==user?.id).map(m=>({...normalizePerson(m),joinedAt:nowIso,leftAt:null,leftReason:null}));
+   const nextMembers=dedupeById([{...user,joinedAt:nowIso,leftAt:null,leftReason:null},...picked]);
    const nextProj={
     id:crypto.randomUUID(),
     name:cleanName,
@@ -4447,8 +4583,8 @@ export default function App(){
     }
     if(res?.outcome==='approved'){
      const nextMembers=res.team?.members?.length
-      ? normalizeTeamMembers(res.team.members)
-      : [...project.members,normalizePerson(candidate)];
+      ? normalizeUniqueTeamMembers(res.team.members)
+      : dedupeById([...project.members,normalizePerson(candidate)]);
      setProjects(prev=>prev.map(p=>p.id!==project.id?p:{
       ...p,
       members:nextMembers,
@@ -4584,7 +4720,7 @@ export default function App(){
       votes
      };
     }
-    const nextMembers=[...p.members,jr.person];
+    const nextMembers=dedupeById([...p.members,jr.person]);
     toastText=`${jr.person.username} joined the team by majority vote (${yes}/${total} yes). Team roles updated.`;
     appendDemoProjectSystemMessage(p.id,toastText);
     return {
@@ -4649,8 +4785,8 @@ export default function App(){
      if(p.id!==project.id)return p;
      const jr=p.joinRequests?.find(x=>x.id===requestId);
      const nextMembers=updatedTeam?.members?.length
-      ? normalizeTeamMembers(updatedTeam.members)
-      : [...p.members,normalizePerson(winner||jr?.person)].filter(Boolean);
+      ? normalizeUniqueTeamMembers(updatedTeam.members)
+      : dedupeById([...p.members,normalizePerson(winner||jr?.person)].filter(Boolean));
      const nextVotes={...(p.votes||{})};
      delete nextVotes[requestId];
      return {
@@ -4810,7 +4946,7 @@ export default function App(){
  if(view==='auth'){
   return (
    <div className="auth-shell">
-    <ThemeToggle theme={theme} onToggle={toggleTheme} className="auth-theme-toggle"/>
+    <ThemePicker theme={theme} onChange={setTheme} className="auth-theme-toggle"/>
     <section className="auth-card">
      <div className="brand"><BrandMark/><span>ProjectCrew</span></div>
      <div className="eyebrow">Find people who fit your project</div>
@@ -4887,7 +5023,7 @@ export default function App(){
        ? <span className="newcomer-top-pill" title="Your self-assessed ratings are used privately for matching until you receive ratings from 3 projects">Newcomer · {getRatedProjectsCount(user)}/{MIN_RATED_PROJECTS_FOR_PUBLIC_RATING} rated</span>
        : <span>Rating: ★ {shownRating(user)}</span>}
       {project&&<span className="busy-pill">On a project</span>}
-      <ThemeToggle theme={theme} onToggle={toggleTheme}/>
+      <ThemePicker theme={theme} onChange={setTheme}/>
      </div>
     </header>
 
