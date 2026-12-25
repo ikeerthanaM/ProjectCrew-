@@ -51,17 +51,55 @@ function looksLikeSupabaseKey(value){
   return /^sb_(publishable|secret)_[A-Za-z0-9._-]{10,}$/.test(v)||/^eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(v);
 }
 
+function isValidHttpUrl(value){
+  try{
+    const parsed=new URL(value);
+    return parsed.protocol==='https:'||parsed.protocol==='http:';
+  }catch{
+    return false;
+  }
+}
+
+function isSupabaseFetchError(err){
+  if(!err)return false;
+  const name=String(err.name||'');
+  const msg=String(err.message||'').toLowerCase();
+  const details=String(err.details||'').toLowerCase();
+  const code=String(err.code||err.cause?.code||'').toUpperCase();
+  if(name==='AuthRetryableFetchError')return true;
+  if(msg.includes('fetch failed')||details.includes('fetch failed'))return true;
+  if(['ENOTFOUND','EAI_AGAIN','ECONNREFUSED','ECONNRESET','ETIMEDOUT','UND_ERR_CONNECT_TIMEOUT','UND_ERR_SOCKET','CERT_HAS_EXPIRED','DEPTH_ZERO_SELF_SIGNED_CERT','ERR_TLS_CERT_ALTNAME_INVALID'].includes(code))return true;
+  if(err.cause&&isSupabaseFetchError(err.cause))return true;
+  return false;
+}
+
+function formatSupabaseUnavailableMessage(err){
+  const code=String(err?.cause?.code||err?.code||'').toUpperCase();
+  const text=`${err?.details||''} ${err?.message||''}`.toUpperCase();
+  if(code==='ENOTFOUND'||code==='EAI_AGAIN'||text.includes('ENOTFOUND')||text.includes('EAI_AGAIN')){
+    return 'Cannot reach the configured Supabase project (DNS lookup failed). The project may be paused or deleted, or SUPABASE_URL may be incorrect. You can also try the interactive demo.';
+  }
+  if(code==='ECONNREFUSED'||text.includes('ECONNREFUSED')){
+    return 'Connection to Supabase was refused. Check SUPABASE_URL and ensure the Supabase service is running. You can also try the interactive demo.';
+  }
+  if(code==='ETIMEDOUT'||code==='UND_ERR_CONNECT_TIMEOUT'||text.includes('ETIMEDOUT')||text.includes('CONNECT_TIMEOUT')){
+    return 'Connection to Supabase timed out. Check your Supabase project status or try the interactive demo.';
+  }
+  return 'Unable to reach Supabase right now. Check that SUPABASE_URL and your Supabase project are active, or try the interactive demo.';
+}
+
 const SUPABASE_URL=(process.env.SUPABASE_URL||'').trim();
 const SUPABASE_SERVICE_ROLE_KEY=(process.env.SUPABASE_SERVICE_ROLE_KEY||'').trim();
 const RAW_PUBLIC_KEY=(process.env.SUPABASE_PUBLISHABLE_KEY||process.env.SUPABASE_ANON_KEY||'').trim();
 const SUPABASE_AUTH_KEY=(looksLikeSupabaseKey(RAW_PUBLIC_KEY)?RAW_PUBLIC_KEY:SUPABASE_SERVICE_ROLE_KEY).trim();
+const SUPABASE_CONFIG_VALID=Boolean(SUPABASE_URL&&isValidHttpUrl(SUPABASE_URL)&&SUPABASE_SERVICE_ROLE_KEY);
 
-const supabase=SUPABASE_URL&&SUPABASE_SERVICE_ROLE_KEY
+const supabase=SUPABASE_CONFIG_VALID
   ? createClient(SUPABASE_URL,SUPABASE_SERVICE_ROLE_KEY,{auth:{autoRefreshToken:false,persistSession:false,detectSessionInUrl:false}})
   : null;
 
 function createAuthClient(key=SUPABASE_AUTH_KEY){
-  if(!SUPABASE_URL||!key)return null;
+  if(!SUPABASE_CONFIG_VALID||!key)return null;
   return createClient(SUPABASE_URL,key,{
     auth:{autoRefreshToken:false,persistSession:false,detectSessionInUrl:false}
   });
@@ -2074,14 +2112,23 @@ async function auth(req,res,next){
     const token=extractBearer(req);
     if(!token)return fail(res,401,'Please sign in again.');
     const {data,error}=await supabase.auth.getUser(token);
-    if(error||!data?.user){
+    if(error){
+      if(isSupabaseFetchError(error)){
+        return fail(res,503,formatSupabaseUnavailableMessage(error));
+      }
+      return fail(res,401,'Your session expired or is invalid. Please sign in again.');
+    }
+    if(!data?.user){
       return fail(res,401,'Your session expired or is invalid. Please sign in again.');
     }
     req.userId=data.user.id;
     req.authUser=data.user;
     req.accessToken=token;
     next();
-  }catch{
+  }catch(err){
+    if(isSupabaseFetchError(err)){
+      return fail(res,503,formatSupabaseUnavailableMessage(err));
+    }
     return fail(res,401,'Please sign in again.');
   }
 }
@@ -2225,10 +2272,24 @@ async function refreshRating(id){
   await supabase.from('profiles').update({completed_projects:completed.length,rating:Number(rating.toFixed(2))}).eq('id',id);
 }
 
-app.get('/api/health',(_req,res)=>res.json({ok:true,configured:Boolean(supabase)}));
+app.get('/api/health',async(_req,res)=>{
+  if(!supabase)return res.json({ok:true,configured:false,reachable:false,reason:'missing_or_invalid_config'});
+  try{
+    const controller=new AbortController();
+    const timer=setTimeout(()=>controller.abort(),4000);
+    const resp=await fetch(`${SUPABASE_URL.replace(/\/+$/,'')}/auth/v1/health`,{
+      method:'GET',
+      signal:controller.signal
+    }).finally(()=>clearTimeout(timer));
+    return res.json({ok:true,configured:true,reachable:resp.ok||resp.status<500,status:resp.status});
+  }catch(err){
+    const code=String(err?.cause?.code||err?.code||err?.name||'FETCH_FAILED');
+    return res.json({ok:true,configured:true,reachable:false,reason:code});
+  }
+});
 
 app.use('/api',(req,res,next)=>{
-  if(!supabase)return fail(res,503,'Configure SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY in environment variables to use accounts and saved data.');
+  if(!supabase)return fail(res,503,'Configure a valid SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY in environment variables to use accounts and saved data.');
   next();
 });
 
@@ -2253,6 +2314,9 @@ app.post('/api/auth/register',rateLimit('register',15,15*60*1000),asyncRoute(asy
     if(nameErr.code==='42P01'||nameErr.code==='PGRST205'){
       return fail(res,503,'Database tables are not set up yet. Run supabase/schema.sql in your Supabase SQL Editor first.');
     }
+    if(isSupabaseFetchError(nameErr)){
+      return fail(res,503,formatSupabaseUnavailableMessage(nameErr));
+    }
     throw nameErr;
   }
   if(existingUsername)return fail(res,409,'That username is already taken.');
@@ -2264,6 +2328,9 @@ app.post('/api/auth/register',rateLimit('register',15,15*60*1000),asyncRoute(asy
     user_metadata:{username}
   });
   if(createErr){
+    if(isSupabaseFetchError(createErr)){
+      return fail(res,503,formatSupabaseUnavailableMessage(createErr));
+    }
     const msg=createErr.message||'Could not create your account.';
     const lower=msg.toLowerCase();
     if(lower.includes('already been registered')||lower.includes('already registered')||lower.includes('already exists')||createErr.status===422){
@@ -2321,6 +2388,9 @@ app.post('/api/auth/login',rateLimit('login',25,15*60*1000),asyncRoute(async(req
     password:input.data.password
   }));
   if(error){
+    if(isSupabaseFetchError(error)){
+      return fail(res,503,formatSupabaseUnavailableMessage(error));
+    }
     const lower=(error.message||'').toLowerCase();
     if(lower.includes('email not confirmed')){
       return fail(res,403,'This older account is still pending email confirmation in Supabase. Confirm or delete it in Authentication → Users, then try again.');
@@ -2347,7 +2417,13 @@ app.post('/api/auth/refresh',rateLimit('refresh',40,15*60*1000),asyncRoute(async
   const parsed=z.object({refreshToken:z.string().trim().min(10).max(4096)}).safeParse(req.body);
   if(!parsed.success)return fail(res,400,'Missing refresh token.');
   const {data,error}=await runAuthAction(client=>client.auth.refreshSession({refresh_token:parsed.data.refreshToken}));
-  if(error||!data?.session?.access_token){
+  if(error){
+    if(isSupabaseFetchError(error)){
+      return fail(res,503,formatSupabaseUnavailableMessage(error));
+    }
+    return fail(res,401,'Session expired. Please sign in again.');
+  }
+  if(!data?.session?.access_token){
     return fail(res,401,'Session expired. Please sign in again.');
   }
   res.json({
@@ -4436,6 +4512,11 @@ app.get('*',(req,res,next)=>{
 });
 
 app.use((err,_req,res,_next)=>{
+  if(isSupabaseFetchError(err)){
+    const code=String(err?.cause?.code||err?.code||'FETCH_FAILED');
+    console.warn(`Supabase request failed (${code}):`,err?.message||'fetch failed');
+    return res.status(503).json({error:formatSupabaseUnavailableMessage(err)});
+  }
   console.error(err?.message||'Unhandled server error');
   res.status(500).json({error:'Something went wrong. Please try again.'});
 });
