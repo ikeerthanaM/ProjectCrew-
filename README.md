@@ -1,49 +1,112 @@
-# ProjectCrew full-stack starter
+# ProjectCrew
 
-A React + Node.js + Supabase starter based on the ProjectCrew workflow. The frontend has an interactive demo mode so you can explore it before connecting a Supabase project. The Node API contains the JWT, Argon2id, profile, match, invite, team vote, project completion, and rating routes.
+A full-stack **React + Express + Supabase** app for matching people to build projects together based on complementary roles, skill ratings, and team preferences. Includes an interactive browser demo mode so you can explore the app before connecting Supabase.
 
-## Run the demo
+## Main Features
 
-1. Install Node.js LTS.
-2. Open a terminal in this folder.
-3. Run `npm install`.
-4. Run `npm run dev` and open the Vite address shown in the terminal.
-5. Choose **Try the interactive demo**. The demo stores example profiles and projects in this browser only.
+- **Accounts & Profiles**: Pseudonymous usernames, Argon2id password hashing, in-memory Bearer JWT auth, and editable bios.
+- **Roles & Preferences**: Categorized role picker for offered roles (1–5★ self-assessed ratings), required roles, optional roles, and prohibited roles.
+- **Matching & Search**: Reciprocal exact matching for people suggestions, combined team-profile matching for active teams, and filterable open search.
+- **Invitations**: Send individual or team invitations with a project idea. Recipients can accept, pass, or start a chat-first conversation.
+- **Project Lifecycle & Governance**:
+  - Join requests and member nominations with majority voting and tie-breaking.
+  - Unanimous finish/dissolve closure votes.
+  - 3/5 majority removal (kick) votes.
+  - Leave anytime and **Continue together** to start a new project with past teammates.
+- **Ratings & Newcomer Status**: New users appear as **Newcomer** until completing 3 rated projects, then display teammate-averaged ratings across overlapping project stints.
+- **Profile Pictures & Privacy**: JPEG/PNG/WEBP avatar uploads (up to 2 MB) stored in Supabase Storage with 3-tier visibility (`public`, `team_only`, `selected_people`) and initials fallback.
+- **Blocking, Reports & Past Teammates**: Block/unblock users across search, suggestions, invites, votes, and chats; report profiles; browse and reconnect with past teammates.
+- **Encrypted Chat**: Client-side end-to-end encryption (`ECDH-P256 + AES-256-GCM`) for invite, project, and direct messages when connected to the API.
+- **Custom Color Palettes**: User-selectable palettes persisted in the browser (**Forest**, **Sage Paper**, **Warm Sand**, **Ocean Slate**, **Dusk Plum**).
 
-## Connect Supabase and the API
+## Quick Start
 
-1. Create a Supabase project.
-2. In Supabase SQL Editor, run `supabase/schema.sql`.
-3. Copy `server/.env.example` to `server/.env`.
-4. Fill in `SUPABASE_URL`, the server-only `SUPABASE_SERVICE_ROLE_KEY`, and a long random `JWT_SECRET`.
-5. Run `npm install` from the project root, then `npm run dev`.
-6. Create an account from the app. The API uses Argon2id to hash passwords and returns a short-lived JWT for Bearer authentication. JWTs are kept in React memory and are not written to local storage.
+### Run the demo
+```bash
+npm install
+npm run dev
+```
+Open the app and choose **Try the interactive demo**. Demo data is stored locally in the browser.
 
-Keep the Supabase service-role key and JWT secret in `server/.env` only. Never add either to the React client or commit `.env` files. Configure HTTPS, backups, rate limits, email recovery, moderation, and stricter Supabase policies before launching for real users.
+### Connect Supabase
+1. Create a Supabase project and run `supabase/schema.sql` in the SQL Editor.
+2. Copy `.env.example` to `.env` and fill in `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, and a long random `JWT_SECRET`.
+3. Run `npm install` and `npm run dev`.
+4. Optionally seed/clean test accounts with `npm run seed:test -- --count=30` and `npm run seed:cleanup`.
 
-## Included behavior
+Keep `SUPABASE_SERVICE_ROLE_KEY` and `JWT_SECRET` server-side only. Never commit `.env` files.
 
-- Unique pseudonymous usernames, account creation, and profile setup.
-- Multiple skill roles with role-specific specializations and an optional description.
-- A fixed 4.2 displayed rating until three completed projects; then an average across all completed-project feedback, refreshed after each project.
-- Reciprocal suggestions: every required role and specialization must match exactly in both directions.
-- Open search: available users only; exact role/specialization coverage ranks first, then rating. “Browse all” allows invitations to any available person.
-- Project invitations include a short idea. Recipients can accept, pass, or choose a chat-first conversation.
-- Active project members are excluded from suggestions and search. Members can leave a project at any time; the remaining group can continue. A project can be completed or dissolved, rated, and continued with the same group as a new project.
-- Unlimited team size. Existing members vote on join requests. When all members have voted, the server selects by vote count; ties use newcomer status, fewer projects for newcomers, rating, completed-project count, then a random choice. A candidate must receive majority approval.
-- Click a username/avatar to view rating and completed-project count. Profile reports are supported by the API and demo UI.
-- Profile picture upload (JPEG, PNG, or WEBP up to 2 MB stored in the private `avatars` Supabase Storage bucket at `avatars/{userId}`) with 3-tier server-enforced visibility (`public` Open to All, `team_only` Only Team Members, `selected_people` Only Selected People via `avatar_allowed_viewers`), signed URLs, and automatic initials fallback whenever `avatar_url` is `null`.
+## NPM Scripts
 
-## Main files
+- `npm run dev` — Build `client` and start `server`
+- `npm start` — Start `server`
+- `npm run dev:web` — Start Vite dev server (port `3000`, proxies `/api` to `:4000`)
+- `npm run dev:api` — Start Express API with watch mode
+- `npm run build` — Build `client` into `client/dist`
+- `npm run seed:test` / `npm run seed:cleanup` — Create or remove Supabase test accounts
 
-- `client/src/App.jsx` — React screens, local demo data, matching display, invites, project lifecycle, ratings, and profile picture / visibility controls.
-- `client/src/styles.css` — layout and responsive styles.
-- `client/src/api.js` — authenticated API helper (supports JSON and `FormData` uploads).
-- `server/src.js` — Express API, auth verification, matching rules, voting, rating updates, and `POST /api/profile/avatar` + visibility enforcement (`getVisibleAvatar`).
-- `supabase/schema.sql` — tables (`profiles`, `avatar_allowed_viewers`, projects, invites, votes), constraints, RLS, and rating refresh function.
-- `.env.example` — server configuration template.
+## Repository Structure
 
-## Important prototype limits
+```text
+.
+├── .env.example                      # Environment variable template
+├── .gitignore
+├── LICENSE
+├── README.md
+├── metadata.json
+├── package.json                      # Workspace config and root scripts
+│
+├── client/                           # React + Vite frontend (@projectcrew/client)
+│   ├── index.html                    # HTML entry point
+│   ├── package.json
+│   ├── vite.config.js                # Vite server and API proxy config
+│   ├── public/                       # Icons and web manifest
+│   │   ├── apple-touch-icon.png
+│   │   ├── favicon-32x32.png
+│   │   ├── favicon.svg
+│   │   ├── icon-512.png
+│   │   └── site.webmanifest
+│   └── src/
+│       ├── main.jsx                  # React root entry point
+│       ├── App.jsx                   # Views, demo mode, chat, governance, and modals
+│       ├── styles.css                # Layout, components, palettes, and responsive styles
+│       ├── api.js                    # Authenticated fetch helper (JSON + FormData)
+│       ├── e2ee.js                   # Web Crypto E2EE helpers
+│       ├── projectGovernance.js      # Shared vote tallies and tenure overlap math
+│       ├── roles.js                  # Categorized role catalog
+│       └── teamMatching.js           # Shared team role aggregation and matching engine
+│
+├── server/                           # Express API backend (@projectcrew/server)
+│   ├── package.json
+│   ├── src.js                        # Auth, matching, invites, voting, chat, avatars, and static serving
+│   └── seed-test-accounts.js         # Bulk test account seeding script
+│
+├── supabase/
+│   └── schema.sql                    # PostgreSQL tables, constraints, RLS policies, and rating function
+│
+└── .agents/                          # Engineering docs, skills, and workflows
+    ├── agents.md
+    ├── skills/
+    └── workflows/
+```
 
-Demo profiles, ratings, votes, and chats are sample data. The demo chat is stored in browser local storage and is **not end-to-end encrypted**. The API starter does not yet implement end-to-end key management; do not use it for private conversations. Use a reviewed E2E design before enabling real private chat. The SQL/API starter also needs production security review, atomic transactions for simultaneous votes/invites, abuse controls, account recovery, and moderation workflows before public deployment.
+## Main Database Tables (`supabase/schema.sql`)
 
+- **Users**: `profiles`, `avatar_allowed_viewers`, `skills`, `requirements`, `user_blocks`, `reports`
+- **Projects**: `projects`, `project_members`, `invites`, `join_requests`, `join_votes`, `project_close_votes`, `project_kick_proposals`, `project_kick_votes`, `project_ratings`
+- **Messaging & Keys**: `project_messages`, `invite_messages`, `direct_conversations`, `direct_messages`, `user_chat_keys`, `chat_room_keys`
+
+## Main API Routes (`server/src.js`)
+
+- **Health**: `GET /api/health`
+- **Auth**: `POST /api/auth/register`, `login`, `refresh`, `logout`
+- **Profile & Avatars**: `GET /api/me`, `PUT /api/me/profile`, `GET /api/profile/avatar-viewer-candidates`, `POST/DELETE /api/profile/avatar`
+- **Discovery**: `GET /api/people/suggestions`, `GET /api/people/search`, `GET /api/teams/suggestions`
+- **Invitations**: `POST /api/invites`, `GET /api/invites`, `GET /api/invites/sent`, `POST /api/invites/:id/respond`, `POST /api/projects/:id/invites`
+- **Projects & Governance**: `GET /api/projects/current`, `history`, `POST /api/projects/continue-with-people`, `POST /api/projects/:id/continue`, `leave`, `finish-vote`, `finish`, `nominate`, `join-requests`, `resolve-join-vote`, `kick-votes`
+- **Messaging & E2EE**: `GET/PUT /api/me/chat-key`, `GET /api/chat-keys/:roomType/:roomId`, `POST /api/chat-keys/:roomType/:roomId/share`, `GET/POST /api/invites/:id/messages`, `GET/POST /api/projects/:id/messages`, `GET/POST /api/direct-chats`, `GET/POST /api/direct-chats/:id/messages`
+- **Safety & History**: `GET /api/past-teammates`, `GET/POST/DELETE /api/blocks`, `POST /api/projects/:id/ratings`, `POST /api/reports`
+
+## Prototype Notes
+
+Demo mode stores sample profiles, projects, votes, and chats in browser `localStorage`; **demo chat is not end-to-end encrypted**. Review production security (HTTPS, rate limiting, atomic transactions for concurrent votes/invites, account recovery, backups, and moderation) before launching to real users.
